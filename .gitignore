@@ -1,0 +1,8 @@
+node_modules/
+*.bak-*
+state.json
+history.json
+accounts.json
+provider-control.json
+claims/
+run-now

@@ -1,0 +1,16 @@
+{
+  "name": "magpie-route-tuner",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": { ".": "./index.mjs", "./server": "./index.mjs" },
+  "license": "MIT",
+  "keywords": ["magpie", "routing", "weight", "plugin"],
+  "magpie": {
+    "name": "路由调优",
+    "summary": {
+      "zh": "按质量、余额、价格给自动组算权重，交给 magpie 的 routing=weight 分发；临期额度优先保障。不参与转发、不改源码。",
+      "en": "Scores each routing group's members by quality, balance and price, and applies magpie's routing=weight. No proxying, no source changes."
+    }
+  }
+}

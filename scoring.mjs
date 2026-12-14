@@ -1,0 +1,206 @@
+// Pure scoring: no network, no CLI, no timer. All times are milliseconds.
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+export function quantile(samples, field, q) {
+  const a = samples.filter(s => Number.isFinite(s[field]) && s[field] > 0 && s.w > 0).sort((a,b) => a[field]-b[field]);
+  if (!a.length) return null;
+  const total = a.reduce((n,s) => n+s.w,0);
+  let sum = 0;
+  for (const s of a) { sum += s.w; if (sum >= total*q) return s[field]; }
+  return a.at(-1)[field];
+}
+
+function metricFactor(row, pool, field, minSamples, largerBetter = false) {
+  const by = ['duration', 'endToEnd'].includes(field) ? 'completionProfile' : 'profile';
+  let sum = 0, mass = 0, count = 0;
+  const details = [];
+  const profiles = new Set(pool.flatMap(r => r.samples.map(s => s[by])));
+  for (const profile of profiles) {
+    const groups = pool.map(r => ({r, samples:r.samples.filter(s => s[by] === profile && Number.isFinite(s[field]) && s[field] > 0)}));
+    const comparable = groups.filter(g => g.samples.length >= minSamples);
+    const own = groups.find(g => g.r === row);
+    if (!own || own.samples.length < minSamples || comparable.length < 2) continue;
+    const p50 = quantile(own.samples,field,0.5), tail = quantile(own.samples,field,largerBetter ? 0.1 : 0.9);
+    const best50 = (largerBetter ? Math.max : Math.min)(...comparable.map(g => quantile(g.samples,field,0.5)));
+    const bestTail = (largerBetter ? Math.max : Math.min)(...comparable.map(g => quantile(g.samples,field,largerBetter ? 0.1 : 0.9)));
+    const factor = Math.sqrt(clamp(largerBetter ? p50/best50 : best50/p50,0.1,1) * clamp(largerBetter ? tail/bestTail : bestTail/tail,0.1,1));
+    // Weight profiles by the group's workload, not the site's favorite easy requests.
+    const w = groups.reduce((n,g)=>n+g.samples.reduce((n,s)=>n+s.w,0),0);
+    sum += Math.log(factor)*w; mass += w; count += own.samples.length;
+    details.push({profile,n:own.samples.length,p50,tail});
+  }
+  // Unknown speed is neutral-ish, never mislabeled as zero latency.
+  return {factor:mass ? Math.exp(sum/mass) : 0.85, count, profiles:details};
+}
+
+export function actualShares(rows, group, index, samples) {
+  const members = new Set(group.members), seen = new Set(), hits = [];
+  for (const r of rows) {
+    if (r.groupId !== group.cliId || r.initialChoice !== true || !r.initialMember) continue;
+    const routeKey = r.route_id ?? `${r.t}|${r.provider}|${r.served}`;
+    if (seen.has(routeKey)) continue;
+    seen.add(routeKey);
+    if (members.has(r.initialMember)) hits.push({ member: r.initialMember, t: r.t });
+  }
+  const last = hits.slice(-samples), counts = new Map();
+  for (const hit of last) counts.set(hit.member, (counts.get(hit.member) ?? 0) + 1);
+  return { total: last.length, counts, eligible: true };
+}
+
+function resolvePidLocal(name, index) {
+  if (!name) return name;
+  const raw = String(name);
+  const base = raw.split("#", 1)[0];
+  if (index.ids.has(raw)) return raw;
+  if (index.ids.has(base)) return base;
+  const mapped = index.alias.get(raw) ?? index.alias.get(base);
+  if (mapped) return mapped;
+  const hits = [...index.ids].filter(id => id.startsWith(base) && id !== base);
+  return hits.length === 1 ? hits[0] : base;
+}
+
+export function attachRouteSignals(rows, traces, index = { ids: new Set(), alias: new Map() }, weightedRefs = null) {
+  const byId = new Map(traces.filter(r => r?.id !== undefined).map(r => [String(r.id), r]));
+  return rows.map(r => {
+    const trace = byId.get(String(r.route_id));
+    if (!trace) return r;
+    const result = { ...r };
+    const attempts = Array.isArray(trace.tries) ? trace.tries : [];
+    result.groupId = trace.group?.ref ?? (trace.group?.id ? `auto/${trace.group.id}` : null);
+    const actualPid = resolvePidLocal(r.provider, index);
+    const matching = attempts.filter(t => resolvePidLocal(t.id, index) === actualPid);
+    const attempt = matching.find(t => Number(t.status) === Number(r.status) && t.done !== false) ?? matching.at(-1);
+    if (attempt) {
+      result.attempt_ms = attempt.ms;
+      result.attempt_ttft_ms = attempt.ttft;
+      result.first_text_ms = attempt.firstText;
+      result.traceAttempts = attempts.length;
+      result.routeChosenProvider = attempt.id;
+      result.observedProvider = resolvePidLocal(attempt.id, index);
+    }
+    // One route is one independent group choice. Later failovers and sticky
+    // follow-up requests must not turn into extra feedback samples.
+    const first = attempts[0];
+    if (first) result.initialMember = `${resolvePidLocal(first.id, index)}/${first.model ?? r.model}`;
+    const affinityMode = trace.affinity?.mode ?? trace.group?.affinity;
+    const sticky = trace.affinity === true || trace.affinity?.within === true || trace.affinity?.kept === true
+      || (affinityMode && affinityMode !== "off" && trace.affinity?.why !== "first");
+    result.initialChoice = Boolean(result.groupId && (!weightedRefs || weightedRefs.has(result.groupId)) && result.initialMember && !sticky);
+    result.routeEndToEndMs = trace.ms;
+    result.routeEndToEndTtft = trace.ttft;
+    return result;
+  });
+}
+
+export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares}) {
+  const minSamples = cfg.metrics?.minSamples ?? 5;
+  const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,...cfg.health};
+  const priorSamples = clamp(Number(cfg.priorSamples ?? 4), 0, 32);
+  const balanceEpsilon = Math.max(0.0001, Number(cfg.balanceEpsilonUsd ?? 0.01));
+  const usableBalanceFloor = Number.isFinite(Number(cfg.lowBalanceUsd)) ? Math.max(0, Number(cfg.lowBalanceUsd)) : 1;
+  const rows = group.members.map(member => {
+    const pid = member.split('/')[0];
+    const s = usage.get(member) ?? {n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};
+    const available = !group.unavailable?.has(member);
+    const degraded = s.calls >= health.minSamples && (s.ok/Math.max(s.n,1e-9) < health.minSuccessRate || s.failures >= health.failureStreak);
+    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,balance:balances.get(pid)??null,rate:rates.get(pid)??1};
+  });
+  // A small group prior keeps one lucky first success from jumping over mature members.
+  const priorN = rows.reduce((n, r) => n + Math.max(0, Number(r.n) || 0), 0);
+  const priorOK = rows.reduce((n, r) => n + Math.max(0, Number(r.ok) || 0), 0);
+  const groupPrior = priorN > 0 ? clamp(priorOK / priorN, 0.05, 0.95) : 0.5;
+  for (const r of rows) {
+    r.succ = r.n + priorSamples > 0
+      ? (r.ok + priorSamples * groupPrior) / (r.n + priorSamples)
+      : groupPrior;
+  }
+  const usable = rows.filter(r => r.available);
+  const healthy = usable.filter(r => r.okCount > 0 && !r.degraded);
+  const pool = healthy.length ? healthy : usable.filter(r => !r.degraded);
+  const normal = new Set(pool);
+  // Only currently usable comparison members define the balance scale. Off or
+  // failed sites must not distort it; several model aliases share one balance.
+  const knownBalances = [...new Map(pool.filter(r => Number.isFinite(r.balance) && r.balance >= 0)
+    .map(r => [r.pid, r])).values()];
+  const balanceScale = clamp(Number(cfg.balanceScale ?? 0.25), 0, 1);
+  const balanceMinFactor = clamp(Number(cfg.balanceMinFactor ?? 0.6), 0.1, 1);
+  const balanceMaxFactor = Math.max(1, Number(cfg.balanceMaxFactor ?? 1.4));
+  let balanceLogMean = null;
+  if (knownBalances.length > 1) {
+    balanceLogMean = knownBalances.reduce((sum, r) => sum + Math.log(Math.max(balanceEpsilon, r.balance)), 0) / knownBalances.length;
+  }
+  const now = Date.now();
+  for (const r of rows) {
+    const metrics = {};
+    for (const f of ['ttft','firstText','duration','endToEnd','speed']) metrics[f] = metricFactor(r,pool,f,minSamples,f==='speed');
+    const coefficients = {ttft:0.35,firstText:0.15,duration:0.2,endToEnd:0.15,speed:0.15,...cfg.metrics?.weights};
+    const factors = Object.entries(metrics).filter(([f,m]) => m.count > 0 && coefficients[f] > 0);
+    const denom = factors.reduce((n,[f])=>n+coefficients[f],0);
+    const speedFactor = denom ? Math.exp(factors.reduce((n,[f,m])=>n+Math.log(m.factor)*coefficients[f],0)/denom) : 0.85;
+    r.metrics = metrics;
+    r.latFactor = speedFactor;
+    r.p50 = quantile(r.samples,'ttft',0.5);
+    r.p90 = quantile(r.samples,'ttft',0.9);
+    r.durationP50 = quantile(r.samples,'duration',0.5);
+    r.endToEndP50 = quantile(r.samples,'endToEnd',0.5);
+    r.speedP50 = quantile(r.samples,'speed',0.5);
+    // Success and measured response quality dominate; funds cannot rescue a bad site.
+    r.qualityScore = Math.pow(succFinite(r.succ),cfg.exponents?.quality ?? 2)*speedFactor;
+    r.balanceKnown = Number.isFinite(r.balance) && r.balance >= 0;
+    r.lowBalance = r.balanceKnown && r.balance < usableBalanceFloor;
+    r.balFactor = r.balanceKnown && balanceLogMean !== null
+      ? clamp(Math.exp((Math.log(Math.max(balanceEpsilon, r.balance)) - balanceLogMean) * balanceScale), balanceMinFactor, balanceMaxFactor)
+      : 1;
+    r.priceFactor = r.rate >= 0 && Number.isFinite(r.rate) ? 1+0.15*clamp(1-r.rate,-1,1) : 1;
+    const credit = (expiring ?? []).filter(e => e.providerId === r.pid && e.expiresAt > now && e.usd >= cfg.expiring.minUsd).sort((a,b)=>a.expiresAt-b.expiresAt)[0];
+    r.boost = credit && (credit.expiresAt-now)/3600000 <= cfg.expiring.boostHours ? clamp(cfg.expiring.boost,1,1.2) : 1;
+    const secondaryCap = clamp(Number(cfg.secondaryMax ?? 1.25), 1, 1.25);
+    const financial = Math.pow(r.balFactor,cfg.exponents?.balance ?? 0.7);
+    const secondary = clamp(financial*Math.pow(r.priceFactor,cfg.exponents?.price ?? 1)*r.boost,0.6,secondaryCap);
+    r.score = r.qualityScore*secondary;
+  }
+  const best = Math.max(...pool.map(r=>r.score),1e-12);
+  const high = clamp(Math.round(cfg.minWeight*cfg.maxRatio),1,1000);
+  const warmupSuccesses = Math.max(1, Math.floor(Number(cfg.warmupSuccesses ?? 3)));
+  const warmupMaxRatio = Math.max(1, Number(cfg.warmupMaxRatio ?? 2));
+  for (const r of rows) {
+    if (!r.available) r.weight=1;
+    else if (!normal.has(r) || r.okCount === 0) {
+      r.resting=true;
+      // Never-tested members get enough traffic to establish evidence; members
+      // that have already failed stay on the smaller probe weight.
+      r.weight=clamp(Math.round(r.calls === 0 ? cfg.minWeight : (cfg.restingWeight ?? 2)),1,1000);
+    } else {
+      r.weight=clamp(Math.round(high*Math.pow(r.score/best,cfg.gamma)),cfg.minWeight,high);
+      if (r.okCount < warmupSuccesses) r.weight=Math.min(r.weight,Math.round(cfg.minWeight*warmupMaxRatio));
+    }
+    // Low balance is a ceiling, never a promotion: a failed/untested member
+    // keeps its probe weight while a healthy member is capped at minWeight.
+    if (r.lowBalance && r.weight > cfg.minWeight) r.weight=clamp(Math.round(cfg.minWeight),1,1000);
+    r.baseWeight = r.weight;
+  }
+  // Only independent, attributed initial selections can drive feedback. Count
+  // only healthy members so resting probes do not inflate the denominator.
+  const fb = cfg.feedback ?? {};
+  const feedbackPool = healthy.filter(r => !r.lowBalance);
+  const feedbackTotal = feedbackPool.reduce((n,r)=>n+(shares?.counts?.get(r.member)??0),0);
+  if (fb.enabled !== false && shares?.eligible && feedbackTotal >= (fb.minSamples??25) && feedbackPool.length > 1) {
+    const totalW = feedbackPool.reduce((n,r)=>n+r.weight,0);
+    for (const r of feedbackPool) {
+      const actual=(shares.counts.get(r.member)??0)+0.5;
+      const observed=actual/(feedbackTotal+0.5*feedbackPool.length);
+      const target=r.weight/totalW;
+      r.feedback=clamp(Math.pow(target/observed,fb.strength??0.4),0.8,1.25);
+      r.weight=clamp(Math.round(r.weight*r.feedback),cfg.minWeight,high);
+    }
+    // Track the composite quality-and-balance target. Do not re-promote by
+    // quality alone here: that would silently undo the balance protection.
+  }
+  // Reassert the evidence ceiling after feedback; correction is never allowed
+  // to convert one lucky success into a fully warmed member.
+  for (const r of rows) if (r.okCount > 0 && r.okCount < warmupSuccesses) {
+    r.weight = Math.min(r.weight, Math.round(cfg.minWeight * warmupMaxRatio));
+  }
+  return rows;
+}
+const succFinite = x => Number.isFinite(x) ? clamp(x,0.005,1) : 0.5;

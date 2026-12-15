@@ -93,8 +93,11 @@ export function attachRouteSignals(rows, traces, index = { ids: new Set(), alias
 }
 
 export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares}) {
+  const now = Date.now();
   const minSamples = cfg.metrics?.minSamples ?? 5;
-  const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,...cfg.health};
+  const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,streakWindowMinutes:60,recoverySuccesses:3,...cfg.health};
+  const recoverySuccesses = Math.max(1, Math.floor(Number(health.recoverySuccesses ?? 3)));
+  const streakWindowMs = Math.max(1, Number(health.streakWindowMinutes ?? 60)) * 60_000;
   const priorSamples = clamp(Number(cfg.priorSamples ?? 4), 0, 32);
   const balanceEpsilon = Math.max(0.0001, Number(cfg.balanceEpsilonUsd ?? 0.01));
   const usableBalanceFloor = Number.isFinite(Number(cfg.lowBalanceUsd)) ? Math.max(0, Number(cfg.lowBalanceUsd)) : 1;
@@ -102,8 +105,20 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
     const pid = member.split('/')[0];
     const s = usage.get(member) ?? {n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};
     const available = !group.unavailable?.has(member);
-    const degraded = s.calls >= health.minSamples && (s.ok/Math.max(s.n,1e-9) < health.minSuccessRate || s.failures >= health.failureStreak);
-    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,balance:balances.get(pid)??null,rate:rates.get(pid)??1};
+    const successStreak = Math.max(0, Number(s.successStreak ?? 0));
+    const lastFailureAt = Number.isFinite(Number(s.lastFailureAt)) && Number(s.lastFailureAt) > 0 ? Number(s.lastFailureAt) : null;
+    // A failure burst older than streakWindowMinutes is stale evidence: the
+    // windowed success rate still covers an ongoing problem, but one bad
+    // minute (an egress blip) must not hold a recovered site at probe weight
+    // for the whole window.
+    const streakFresh = lastFailureAt === null || now - lastFailureAt <= streakWindowMs;
+    const failing = s.calls >= health.minSamples
+      && (s.ok/Math.max(s.n,1e-9) < health.minSuccessRate || (s.failures >= health.failureStreak && streakFresh));
+    // Consecutive successes prove the site is back without waiting for the
+    // old failures to age out; they clear the degradation at minWeight.
+    const recovered = successStreak >= recoverySuccesses;
+    const degraded = failing && !recovered;
+    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,successStreak,lastFailureAt,balance:balances.get(pid)??null,rate:rates.get(pid)??1};
   });
   // A small group prior keeps one lucky first success from jumping over mature members.
   const priorN = rows.reduce((n, r) => n + Math.max(0, Number(r.n) || 0), 0);
@@ -129,7 +144,6 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
   if (knownBalances.length > 1) {
     balanceLogMean = knownBalances.reduce((sum, r) => sum + Math.log(Math.max(balanceEpsilon, r.balance)), 0) / knownBalances.length;
   }
-  const now = Date.now();
   for (const r of rows) {
     const metrics = {};
     for (const f of ['ttft','firstText','duration','endToEnd','speed']) metrics[f] = metricFactor(r,pool,f,minSamples,f==='speed');
@@ -168,8 +182,13 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
     else if (!normal.has(r) || r.okCount === 0) {
       r.resting=true;
       // Never-tested members get enough traffic to establish evidence; members
-      // that have already failed stay on the smaller probe weight.
-      r.weight=clamp(Math.round(r.calls === 0 ? cfg.minWeight : (cfg.restingWeight ?? 2)),1,1000);
+      // that have already failed start at restingWeight and climb back towards
+      // minWeight with each consecutive success, so a site whose node came back
+      // earns its way out instead of waiting for the window to expire.
+      const steps=clamp(Number(r.successStreak ?? 0),0,recoverySuccesses);
+      const base=Math.max(0,Number(cfg.restingWeight ?? 2));
+      const top=Math.max(base,cfg.minWeight);
+      r.weight=clamp(Math.round(r.calls === 0 ? cfg.minWeight : base+(top-base)*(steps/recoverySuccesses)),1,1000);
     } else {
       r.weight=clamp(Math.round(high*Math.pow(r.score/best,cfg.gamma)),cfg.minWeight,high);
       if (r.okCount < warmupSuccesses) r.weight=Math.min(r.weight,Math.round(cfg.minWeight*warmupMaxRatio));

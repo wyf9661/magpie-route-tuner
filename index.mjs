@@ -64,7 +64,7 @@ const DEFAULTS = {
   hysteresis: 2,
   exponents: { quality: 1.0, balance: 1.0, price: 1.0 },
   metrics: { minSamples: 5, weights: { ttft: 0.35, firstText: 0.15, duration: 0.2, endToEnd: 0.15, speed: 0.15 } },
-  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3 },
+  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
   expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, hardPriority: false, manual: [] },
@@ -274,14 +274,20 @@ function usageStats(rows, index, halfLifeHours = 6) {
     if (!model || String(model).startsWith("group/")) continue;
     const key = String(model).startsWith(`${pid}/`) ? String(model) : `${pid}/${model}`;
     let s = stats.get(key);
-    if (!s) { s = { n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [], failures: 0 }; stats.set(key, s); }
+    if (!s) { s = { n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [], failures: 0, successStreak: 0, lastFailureAt: 0 }; stats.set(key, s); }
     const at = Date.parse(r.t);
     const ageH = Number.isFinite(at) ? Math.max(0, (now - at) / 3600000) : 0;
     const w = Math.pow(0.5, ageH / Math.max(1, halfLifeHours));
     s.n += w;
     s.calls++;
-    if (Number(r.status) !== 200) { s.failures++; continue; }
+    if (Number(r.status) !== 200) {
+      s.failures++;
+      s.successStreak = 0;
+      if (Number.isFinite(at)) s.lastFailureAt = at;
+      continue;
+    }
     s.failures = 0;
+    s.successStreak++;
     s.ok += w;
     s.okCount++;
     const duration = positive(r.attempt_ms ?? r.ms);
@@ -533,6 +539,7 @@ async function runOnce(paths, state) {
       members: rows.map(r => ({
         member: r.member, available: r.available, degraded: r.degraded,
         calls: r.calls, successes: r.okCount, successRate: r.succ,
+        successStreak: r.successStreak, lastFailureAt: r.lastFailureAt,
         balanceUsd: r.balance, balanceFactor: r.balFactor, lowBalance: r.lowBalance,
         quality: r.qualityScore, score: r.score, weight: r.weight,
         initialChoices: shares.counts.get(r.member) ?? 0,

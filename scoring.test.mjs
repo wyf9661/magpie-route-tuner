@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { scoreGroup } from './scoring.mjs';
+import { __test } from './index.mjs';
 const cfg={minWeight:8,maxRatio:3,restingWeight:4,gamma:.6,priorSamples:4,balanceScale:.35,balanceMinFactor:.6,balanceMaxFactor:1.4,lowBalanceUsd:1,warmupSuccesses:3,warmupMaxRatio:2,exponents:{quality:1,balance:1,price:1},metrics:{minSamples:5,weights:{ttft:0,firstText:0,duration:0,endToEnd:0,speed:0}},health:{minSamples:5,minSuccessRate:.75,failureStreak:3},feedback:{enabled:false,minSamples:40,strength:.3},expiring:{minUsd:.3,boostHours:24,boost:2},secondaryMax:1.25};
 const good={n:100,ok:100,calls:100,okCount:100,samples:[],failures:0};
 const empty={n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};
@@ -60,4 +61,52 @@ test('feedback ignores failed-member attempts in denominator',()=>{
  const a=run({...base,shares:{eligible:true,total:60,counts}});
  const b=run({...base,shares:{eligible:true,total:600,counts:new Map([...counts,['broken/model',540]])}});
  assert.deepEqual(a.map(x=>x.weight),b.map(x=>x.weight));
+});
+test('a stale failure burst no longer holds a healthy-rate site at probe weight',()=>{
+ const now=Date.now();
+ const r=run({stats:{poor:{...good,n:52,ok:41,calls:94,okCount:75,failures:11,successStreak:0,lastFailureAt:now-14*3600_000},rich:good}});
+ assert.equal(by(r,'poor').degraded,false);
+ assert.ok(by(r,'poor').weight>=8,`weight ${by(r,'poor').weight}`);
+});
+test('a recent failure burst still degrades',()=>{
+ const now=Date.now();
+ const r=run({stats:{poor:{...good,n:52,ok:41,calls:94,okCount:75,failures:3,successStreak:0,lastFailureAt:now-60_000},rich:good}});
+ assert.equal(by(r,'poor').degraded,true);
+ assert.equal(by(r,'poor').weight,4);
+});
+test('a low windowed rate stays degraded even after the streak is stale',()=>{
+ const now=Date.now();
+ const r=run({stats:{poor:{...good,n:6,ok:2,calls:11,okCount:4,failures:0,successStreak:0,lastFailureAt:now-22*3600_000},rich:good}});
+ assert.equal(by(r,'poor').degraded,true);
+ assert.equal(by(r,'poor').weight,4);
+});
+test('consecutive successes clear degradation without waiting for the window',()=>{
+ const now=Date.now();
+ const r=run({stats:{poor:{...good,n:6,ok:2,calls:11,okCount:4,failures:0,successStreak:3,lastFailureAt:now-22*3600_000},rich:good}});
+ assert.equal(by(r,'poor').degraded,false);
+ assert.ok(!by(r,'poor').resting);
+ assert.ok(by(r,'poor').weight>=8,`weight ${by(r,'poor').weight}`);
+});
+test('a degraded probe weight climbs with each consecutive success',()=>{
+ const now=Date.now();
+ const mk=(s)=>({...good,n:6,ok:2,calls:11,okCount:4,failures:0,successStreak:s,lastFailureAt:now-22*3600_000});
+ const w=(s)=>by(run({stats:{poor:mk(s),rich:good}}),'poor').weight;
+ assert.equal(w(0),4);
+ assert.ok(w(1)>w(0),`w1 ${w(1)}`);
+ assert.ok(w(2)>w(1),`w2 ${w(2)}`);
+ assert.ok(w(2)<8,`w2 ${w(2)}`);
+});
+test('usageStats tracks the trailing success streak and the last failure time',()=>{
+ const t=(m)=>new Date(Date.now()-m*60000).toISOString();
+ const rows=[
+  {t:t(30),provider:'a',model:'m',status:502},
+  {t:t(20),provider:'a',model:'m',status:200},
+  {t:t(10),provider:'a',model:'m',status:200},
+  {t:t(5),provider:'a',model:'m',status:403},
+  {t:t(1),provider:'a',model:'m',status:200},
+ ];
+ const st=__test.usageStats(rows,{ids:new Set(['a']),alias:new Map()},24).get('a/m');
+ assert.equal(st.successStreak,1);
+ assert.equal(st.failures,0);
+ assert.ok(st.lastFailureAt>0);
 });

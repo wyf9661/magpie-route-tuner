@@ -68,6 +68,13 @@ correction = clamp((目标份额 / 实际份额)^strength, 0.8, 1.25)   # streng
 
 降级期间的探针权重不是固定的：从 `restingWeight` 起步，按 `连续成功次数 / recoverySuccesses` 线性回升到 `minWeight`（默认 4 → 5 → 7 → 8），避免“权重低 → 样本少 → 一直证明不了自己恢复”的死循环。
 
+## 目录不完整保护
+
+插件宿主重启后，插件提供的 provider 可能短暂缺席，`magpie groups` 读到的成员会变少，而 `group set` 会把这份短名单落盘。因此：
+
+- 宿主加载后首轮等 45s 再跑（不抢在 provider 就绪前算权重）；
+- 某组突然少了上次应用过权重的成员时，本轮先不写（记在 `state.json` 的 `shrinkWatch`），下一轮还在才当真删除。
+
 ## 和 newapi-checkin 的分工
 
 - `newapi-checkin`：签到、余额、key 同步、grants 采集、provider 能不能用（`off`）

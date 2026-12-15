@@ -110,3 +110,16 @@ test('usageStats tracks the trailing success streak and the last failure time',(
  assert.equal(st.failures,0);
  assert.ok(st.lastFailureAt>0);
 });
+test('a group that suddenly lost a weighted member is held back one round',()=>{
+ const g=__test.shrinkGuard({'a/m':8,'b/m':8},['a/m'],null);
+ assert.equal(g.skip,true);
+ assert.equal(g.watch,'b/m');
+ const again=__test.shrinkGuard({'a/m':8,'b/m':8},['a/m'],g.watch);
+ assert.equal(again.skip,false);
+ assert.equal(again.watch,null);
+});
+test('a group whose members are all present is not held back',()=>{
+ const g=__test.shrinkGuard({'a/m':8},['a/m','b/m'],null);
+ assert.equal(g.skip,false);
+ assert.equal(g.watch,null);
+});

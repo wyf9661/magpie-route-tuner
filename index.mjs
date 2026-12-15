@@ -211,6 +211,20 @@ const explicitWeights = (weights) => Object.fromEntries(
   Object.entries(weights ?? {}).filter(([, value]) => Number(value) !== 1),
 );
 
+// A plugin host restart can briefly hide the providers a plugin signs in to.
+// `magpie group set` then persists the shorter member list it read (members
+// of missing providers are left out), so a group that suddenly lost a member
+// it had weights for is held back one round: a transient gap is gone by the
+// next round, a real removal is still there and goes through then.
+function shrinkGuard(prevWeights, members, watch) {
+  const list = Array.isArray(members) ? members : [];
+  const missing = Object.keys(prevWeights ?? {}).filter((m) => !list.includes(m));
+  if (!missing.length) return { skip: false, missing, watch: null };
+  const key = [...missing].sort().join(",");
+  if (watch === key) return { skip: false, missing, watch: null };
+  return { skip: true, missing, watch: key };
+}
+
 // ---------------------------------------------------------------------------
 // provider 改名后，usage.jsonl / quotas.json 里的旧名字要靠 host 对回来
 // ---------------------------------------------------------------------------
@@ -478,6 +492,15 @@ async function runOnce(paths, state) {
     if (g.routing === "manual") { report.skipped++; continue; }
     if (only.size && !only.has(g.cliId)) { report.skipped++; continue; }
     if (g.members.every((m) => skip.has(m.split("/")[0]))) { report.skipped++; continue; }
+    workingState.shrinkWatch ??= {};
+    const guard = shrinkGuard(workingState.applied?.[g.cliId]?.weights, g.members, workingState.shrinkWatch[g.cliId]);
+    if (guard.watch) workingState.shrinkWatch[g.cliId] = guard.watch;
+    else delete workingState.shrinkWatch[g.cliId];
+    if (guard.skip) {
+      log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
+      report.skipped++;
+      continue;
+    }
 
     // 临期硬保障：把快到期的站置顶，走 order
     const hard = cfg.expiring.hardPriority
@@ -693,7 +716,7 @@ async function server(input) {
     const every = clamp(Number(cfg.intervalMinutes) || 5, 1, 120) * 60_000;
     timer = setInterval(tick, every);
     timer.unref?.();
-    setTimeout(tick, 8_000).unref?.();
+    setTimeout(tick, 45_000).unref?.();
     log(`已加载，配置目录 ${paths.base}，每 ${every / 60000} 分钟算一次`);
   }
 
@@ -722,4 +745,4 @@ async function server(input) {
 
 export default { id: PROVIDER, server };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

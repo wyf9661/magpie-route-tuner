@@ -6,10 +6,10 @@ const cfg={minWeight:8,maxRatio:3,restingWeight:4,gamma:.6,priorSamples:4,balanc
 const good={n:100,ok:100,calls:100,okCount:100,samples:[],failures:0};
 const empty={n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};
 const bad={...good,ok:0,okCount:0,failures:5};
-function run({stats={poor:good,rich:good,new:empty},balance={poor:2,rich:100},unavailable=[],options={},shares={eligible:true,total:0,counts:new Map()}}={}){
+function run({stats={poor:good,rich:good,new:empty},balance={poor:2,rich:100},credits={},rates={},unavailable=[],options={},shares={eligible:true,total:0,counts:new Map()}}={}){
  const group={members:Object.keys(stats).map(p=>p+'/model'),unavailable:new Set(unavailable.map(p=>p+'/model'))};
  const c={...cfg,...options,feedback:{...cfg.feedback,...options.feedback}};
- return scoreGroup(group,{usage:new Map(Object.entries(stats).map(([p,s])=>[p+'/model',s])),balances:new Map(Object.entries(balance)),rates:new Map(),expiring:[],cfg:c,shares});
+ return scoreGroup(group,{usage:new Map(Object.entries(stats).map(([p,s])=>[p+'/model',s])),balances:new Map(Object.entries(balance)),credits:new Map(Object.entries(credits)),rates:new Map(Object.entries(rates)),expiring:[],cfg:c,shares});
 }
 const by=(rows,p)=>rows.find(r=>r.pid===p);
 test('healthy rich site receives more weight than healthy poor site',()=>{
@@ -45,6 +45,52 @@ test('failed balance does not alter healthy balance reference',()=>{
  const a=run({stats:{poor:good,rich:good},balance:{poor:10,rich:100}});
  const b=run({stats:{poor:good,rich:good,broken:bad},balance:{poor:10,rich:100,broken:1e12}});
  assert.equal(by(a,'poor').balFactor,by(b,'poor').balFactor);assert.equal(by(a,'rich').balFactor,by(b,'rich').balFactor);
+});
+test('credits runway below the floor caps a healthy site at minimum weight',()=>{
+ const credits={poor:{remaining:100,burnPerDay:200,runwayDays:.5},rich:{remaining:1000,burnPerDay:10,runwayDays:100}};
+ const r=run({stats:{poor:good,rich:good},balance:{},credits});
+ assert.equal(by(r,'poor').lowBalance,true);
+ assert.equal(by(r,'poor').weight,8);
+ assert.equal(by(r,'rich').lowBalance,false);
+ assert.ok(by(r,'rich').weight>by(r,'poor').weight);
+ assert.equal(by(r,'poor').creditRemaining,100);
+ assert.equal(by(r,'poor').creditRunwayDays,.5);
+});
+test('credits under the explicit floor are low balance even with no burn',()=>{
+ const r=run({stats:{poor:good,rich:good},balance:{},credits:{poor:{remaining:0,burnPerDay:0,runwayDays:Infinity},rich:{remaining:500,burnPerDay:0,runwayDays:Infinity}}});
+ assert.equal(by(r,'poor').lowBalance,true);
+ assert.equal(by(r,'poor').weight,8);
+});
+test('unknown credits stay neutral and never look low',()=>{
+ const r=run({stats:{poor:good,rich:good},balance:{}});
+ for(const x of r){assert.equal(x.balFactor,1);assert.equal(x.lowBalance,false);assert.equal(x.creditRemaining,null);}
+});
+test('credits low checks both ledgers without comparing them',()=>{
+ const withUsd=run({stats:{poor:good,rich:good},balance:{poor:5,rich:100},credits:{poor:{remaining:1,burnPerDay:10,runwayDays:.1},rich:{remaining:1000,burnPerDay:1,runwayDays:1000}}});
+ assert.equal(by(withUsd,'poor').balFactor<by(withUsd,'rich').balFactor,true);
+ assert.equal(by(withUsd,'poor').lowBalance,true);
+ // With no USD anywhere, the same runway signal still caps the poor site.
+ const creditsOnly=run({stats:{poor:good,rich:good},balance:{},credits:{poor:{remaining:1,burnPerDay:10,runwayDays:.1},rich:{remaining:1000,burnPerDay:1,runwayDays:1000}}});
+ assert.equal(by(creditsOnly,'poor').lowBalance,true);
+ assert.ok(by(creditsOnly,'poor').balFactor<by(creditsOnly,'rich').balFactor);
+});
+test('manual rate reduces weight for an expensive plugin provider',()=>{
+ const a=run({stats:{poor:good,rich:good},balance:{poor:50,rich:100},rates:{poor:1,rich:1}});
+ const b=run({stats:{poor:good,rich:good},balance:{poor:50,rich:100},rates:{poor:10,rich:1}});
+ assert.ok(by(b,'poor').weight<by(a,'poor').weight,`manual rate weight ${by(b,'poor').weight} vs ${by(a,'poor').weight}`);
+});
+test('parseCreditBalance reads Total credits and ignores stale snapshots',()=>{
+ const now=Date.now();
+ const at=new Date(now-60000).toISOString();
+ const entry={readAt:at,quota:{provider:'workbuddy',windows:[
+  {name:'Credits',unit:'credits',limit:500,amount:500},
+  {name:'Extra credits',unit:'credits',limit:920,amount:528.74},
+  {name:'Total credits',unit:'credits',limit:1420,amount:1028.74},
+ ]}};
+ assert.equal(__test.parseCreditBalance(entry,now),391.26);
+ assert.equal(__test.parseCreditBalance(entry,now+2*3600_000),null);
+ const usdNamed={readAt:at,quota:{provider:'x',windows:[{name:'Credits',unit:'usd',limit:10,amount:9}]}};
+ assert.equal(__test.parseCreditBalance(usdNamed,now),null);
 });
 test('all unknown balances yield finite neutral financial factors',()=>{
  const r=run({balance:{}});for(const x of r){assert.equal(x.balFactor,1);assert.ok(Number.isFinite(x.weight));}

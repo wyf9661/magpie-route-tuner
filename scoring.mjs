@@ -92,7 +92,7 @@ export function attachRouteSignals(rows, traces, index = { ids: new Set(), alias
   });
 }
 
-export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares}) {
+export function scoreGroup(group, {usage, balances, credits, rates, expiring, cfg, shares}) {
   const now = Date.now();
   const minSamples = cfg.metrics?.minSamples ?? 5;
   const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,streakWindowMinutes:60,recoverySuccesses:3,...cfg.health};
@@ -118,7 +118,8 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
     // old failures to age out; they clear the degradation at minWeight.
     const recovered = successStreak >= recoverySuccesses;
     const degraded = failing && !recovered;
-    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,successStreak,lastFailureAt,balance:balances.get(pid)??null,rate:rates.get(pid)??1};
+    const credit = credits?.get(pid) ?? null;
+    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,successStreak,lastFailureAt,balance:balances.get(pid)??null,credit,rate:rates.get(pid)??1};
   });
   // A small group prior keeps one lucky first success from jumping over mature members.
   const priorN = rows.reduce((n, r) => n + Math.max(0, Number(r.n) || 0), 0);
@@ -144,6 +145,15 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
   if (knownBalances.length > 1) {
     balanceLogMean = knownBalances.reduce((sum, r) => sum + Math.log(Math.max(balanceEpsilon, r.balance)), 0) / knownBalances.length;
   }
+  // USD 和 credits 是两套账本，不能在同一个对数均值里比较。只在“没有 USD 余额”的
+  // 成员之间按 credits 相对比较，量纲统一后折算成等价的余额因子。
+  const creditPool = pool.filter(r => r.balance === null && r.credit && Number.isFinite(r.credit.remaining));
+  const knownCredits = [...new Map(creditPool.map(r => [r.pid, r])).values()];
+  let creditLogMean = null;
+  if (knownCredits.length > 1) {
+    creditLogMean = knownCredits.reduce((sum, r) => sum + Math.log(Math.max(cfg.creditFloor ?? 0, r.credit.remaining - (cfg.creditFloor ?? 0)) + balanceEpsilon), 0) / knownCredits.length;
+  }
+  const runwayFloor = Math.max(0, Number(cfg.lowBalanceRunwayDays ?? 2));
   for (const r of rows) {
     const metrics = {};
     for (const f of ['ttft','firstText','duration','endToEnd','speed']) metrics[f] = metricFactor(r,pool,f,minSamples,f==='speed');
@@ -161,10 +171,26 @@ export function scoreGroup(group, {usage, balances, rates, expiring, cfg, shares
     // Success and measured response quality dominate; funds cannot rescue a bad site.
     r.qualityScore = Math.pow(succFinite(r.succ),cfg.exponents?.quality ?? 2)*speedFactor;
     r.balanceKnown = Number.isFinite(r.balance) && r.balance >= 0;
-    r.lowBalance = r.balanceKnown && r.balance < usableBalanceFloor;
-    r.balFactor = r.balanceKnown && balanceLogMean !== null
-      ? clamp(Math.exp((Math.log(Math.max(balanceEpsilon, r.balance)) - balanceLogMean) * balanceScale), balanceMinFactor, balanceMaxFactor)
-      : 1;
+    r.creditRemaining = r.credit?.remaining ?? null;
+    r.creditBurnPerDay = r.credit?.burnPerDay ?? null;
+    r.creditRunwayDays = Number.isFinite(r.credit?.runwayDays) ? r.credit.runwayDays : null;
+    // USD 不足或 credits runway 过短都要封顶：两套账本独立判断，不能互相覆盖。
+    const usdLow = r.balanceKnown && r.balance < usableBalanceFloor;
+    const creditLow = r.creditRemaining !== null && (
+      (r.creditBurnPerDay > 0 && r.creditRunwayDays < runwayFloor)
+      || r.creditRemaining <= (cfg.creditFloor ?? 0)
+    );
+    r.lowBalance = usdLow || creditLow;
+    if (r.balanceKnown && balanceLogMean !== null) {
+      r.balFactor = clamp(Math.exp((Math.log(Math.max(balanceEpsilon, r.balance)) - balanceLogMean) * balanceScale), balanceMinFactor, balanceMaxFactor);
+    } else if (r.creditRemaining !== null && creditLogMean !== null) {
+      const value = Math.max(cfg.creditFloor ?? 0, r.creditRemaining - (cfg.creditFloor ?? 0)) + balanceEpsilon;
+      r.balFactor = clamp(Math.exp((Math.log(value) - creditLogMean) * balanceScale), balanceMinFactor, balanceMaxFactor);
+      // runway 低于阈值直接压到低余额档，避免“同组都是高余额 credits 站”时相对因子救它。
+      if (creditLow) r.balFactor = Math.min(r.balFactor, balanceMinFactor);
+    } else {
+      r.balFactor = 1;
+    }
     r.priceFactor = r.rate >= 0 && Number.isFinite(r.rate) ? 1+0.15*clamp(1-r.rate,-1,1) : 1;
     const credit = (expiring ?? []).filter(e => e.providerId === r.pid && e.expiresAt > now && e.usd >= cfg.expiring.minUsd).sort((a,b)=>a.expiresAt-b.expiresAt)[0];
     r.boost = credit && (credit.expiresAt-now)/3600000 <= cfg.expiring.boostHours ? clamp(cfg.expiring.boost,1,1.2) : 1;

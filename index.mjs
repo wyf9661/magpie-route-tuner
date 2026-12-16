@@ -6,8 +6,10 @@
 //
 // 打分（都是相对量，不跨站比绝对余额）：
 //   质量 = 带组内先验收缩的近期成功率 × 延迟系数
-//   余额 = 有效 USD 余额的对数相对因子；低余额是权重上限，不会提升失败站
-//   价格 = 该站这个模型的倍率（magpie provider 输出里的 · 0.05x），越便宜越高
+//   余额 = 有效 USD 余额的对数相对因子；插件 provider 没有 USD 时用 quotas 里的
+//          credits 余额 / usage 里的 credits 消耗算 runway，同样参与因子与低余额封顶
+//   价格 = 该站这个模型的倍率（magpie provider 输出里的 · 0.05x），越便宜越高；
+//          插件 provider 没有倍率标签时保持中性，可用 config.rates 手工指定
 //   weight = minWeight × (score / 组内最高分)^gamma，上限 minWeight×maxRatio
 // 未测试成员拿最低探针，已失败成员拿较小探针；健康成员的最高权重受 maxRatio 限制。
 //
@@ -21,7 +23,9 @@
 //     exponents:{quality,balance,price}, balanceRefUsd,
 //     expiring:{hardHours,boostHours,boost,minUsd,hardPriority,manual:[]},
 //     skipProviders:[], onlyGroups:[], dryRun:false,
-//     rates:{ "<provider>": 0.05 }, balances:{ "<provider>": 12.5 } }
+//     lowBalanceRunwayDays:2, creditFloor:0,
+//     rates:{ "<provider>": 0.05 }, balances:{ "<provider>": 12.5 },
+//     creditBalances:{ "<provider>": 391 }, creditBurnRates:{ "<provider>": 430 } }
 // 状态 <magpie config>/route-tuner/state.json（已应用的权重、临期覆盖、倍率缓存）。
 
 import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir } from "node:fs/promises";
@@ -55,6 +59,8 @@ const DEFAULTS = {
   balanceMinFactor: 0.6,
   balanceMaxFactor: 1.4,
   lowBalanceUsd: 1,
+  lowBalanceRunwayDays: 2,
+  creditFloor: 0,
   warmupSuccesses: 3,
   warmupMaxRatio: 2,
   feedback: { enabled: true, samples: 150, strength: 0.3, minSamples: 40 },
@@ -73,6 +79,8 @@ const DEFAULTS = {
   dryRun: false,
   rates: {},
   balances: {},
+  creditBalances: {},
+  creditBurnRates: {},
 };
 
 // ---------------------------------------------------------------------------
@@ -116,6 +124,8 @@ function withDefaults(cfg) {
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
+  merged.lowBalanceRunwayDays = clamp(finite(merged.lowBalanceRunwayDays, DEFAULTS.lowBalanceRunwayDays), 0, 3650);
+  merged.creditFloor = Math.max(0, finite(merged.creditFloor, DEFAULTS.creditFloor));
   merged.minWeight = clamp(Number.isFinite(Number(merged.minWeight)) ? Number(merged.minWeight) : DEFAULTS.minWeight, 1, 1000);
   merged.maxRatio = clamp(Number.isFinite(Number(merged.maxRatio)) ? Number(merged.maxRatio) : DEFAULTS.maxRatio, 1, 20);
   merged.gamma = clamp(finite(merged.gamma, DEFAULTS.gamma), 0.1, 1);
@@ -407,6 +417,71 @@ async function loadRates(paths, state, cfg, providerIds) {
   return rates;
 }
 
+// Plugin providers (WorkBuddy 等) 的额度以 credits 记账，没有 USD 的 balance 字段。
+// quotas.json 的 windows[] 里 Total credits 是总量口径（Credits + Extra credits 已包含在内），
+// 不能把几个窗口相加。amount 是已用、limit 是总额，剩余 = limit - amount。
+// 同一 provider 多账号时取最小剩余：路由只认 provider/model，最穷的账号同样会被抽到。
+function parseCreditBalance(entry, now = Date.now(), maxAgeMs = 60 * 60_000) {
+  const q = entry?.quota;
+  if (!q?.provider || !isFreshQuota({ ...entry, readAt: entry?.readAt ?? q?.readAt }, now, maxAgeMs)) return null;
+  const windows = Array.isArray(q.windows) ? q.windows : [];
+  const isCredit = (w) => {
+    const unit = String(w?.unit ?? "").trim();
+    return unit ? /^credits?$/i.test(unit) : /credits?/i.test(String(w?.name ?? ""));
+  };
+  const remainingOf = (w) => {
+    const limit = Number(w?.limit), amount = Number(w?.amount);
+    return Number.isFinite(limit) && Number.isFinite(amount) ? Math.max(0, limit - amount) : null;
+  };
+  const total = windows.find((w) => isCredit(w) && /total/i.test(String(w.name)));
+  if (total) return remainingOf(total);
+  const rest = windows.filter(isCredit).map(remainingOf).filter((x) => x !== null);
+  // 没有 balance/unit 标识时仍接受明确写了 credits 的 quota.balance。
+  const raw = q.balance;
+  const text = typeof raw === "string" ? raw : String(raw ?? "");
+  if (raw !== undefined && /credits?/i.test(`${text} ${q.unit ?? ""}`)) {
+    const m = text.replace(/(?<=\d),(?=\d)/g, "").match(/-?\d+(?:\.\d+)?/);
+    const n = m ? Number(m[0]) : NaN;
+    if (Number.isFinite(n) && n >= 0) rest.push(n);
+  }
+  return rest.length ? Math.max(...rest) : null;
+}
+
+async function loadCredits(paths, cfg, index, usageRows) {
+  const out = new Map(); // pid -> { remaining, burnPerDay, runwayDays }
+  const put = (pid, remaining, manual) => {
+    if (!pid || remaining === null || !Number.isFinite(remaining)) return;
+    const prev = out.get(pid);
+    if (prev && (manual || prev.manual)) return; // 手工覆盖优先；多账号取最小剩余
+    out.set(pid, { remaining: prev ? Math.min(prev.remaining, remaining) : remaining, manual: Boolean(manual) });
+  };
+  for (const [pid, value] of Object.entries(cfg.creditBalances ?? {})) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) put(resolvePid(pid, index), n, true);
+  }
+  const q = await readJson(paths.quotas, null);
+  for (const entry of Object.values(q ?? {})) {
+    const remaining = parseCreditBalance(entry);
+    put(resolvePid(entry?.quota?.provider, index), remaining, false);
+  }
+  if (out.size) {
+    const burn = new Map();
+    for (const r of usageRows) {
+      const pid = resolvePid(r?.observedProvider ?? r?.provider, index);
+      const c = Number(r?.credits);
+      if (pid && Number.isFinite(c) && c > 0) burn.set(pid, (burn.get(pid) ?? 0) + c);
+    }
+    const days = Math.max(0.04, finite(cfg.windowHours, 24) / 24);
+    for (const [pid, info] of out) {
+      const manual = Number(cfg.creditBurnRates?.[pid]);
+      const perDay = Number.isFinite(manual) && manual >= 0 ? manual : (burn.get(pid) ?? 0) / days;
+      info.burnPerDay = perDay;
+      info.runwayDays = perDay > 0 ? info.remaining / perDay : Infinity;
+    }
+  }
+  return out;
+}
+
 async function loadExpiring(paths, cfg) {
   const out = [];
   const st = await readJson(paths.checkin, null);
@@ -478,6 +553,7 @@ async function runOnce(paths, state) {
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
   const usage = usageStats(signals, index, cfg.halfLifeHours ?? 6);
   const balances = await loadBalances(paths, cfg, index);
+  const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
 
@@ -550,7 +626,7 @@ async function runOnce(paths, state) {
     // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
     // 长上下文的留 turn（一轮之内不换，省缓存）。
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
-    const rows = scoreGroup(g, { usage, balances, rates, expiring, cfg, shares });
+    const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares });
     const pulled = rows.filter((r) => r.feedback && (r.feedback > 1.15 || r.feedback < 0.85))
       .map((r) => `${r.member.split("/")[0]}:${r.feedback.toFixed(2)}`);
     if (pulled.length) log(`${g.cliId}: 闭环校正 ${pulled.join(" ")}（样本 ${shares.total}）`);
@@ -564,6 +640,7 @@ async function runOnce(paths, state) {
         calls: r.calls, successes: r.okCount, successRate: r.succ,
         successStreak: r.successStreak, lastFailureAt: r.lastFailureAt,
         balanceUsd: r.balance, balanceFactor: r.balFactor, lowBalance: r.lowBalance,
+        creditRemaining: r.creditRemaining, creditBurnPerDay: r.creditBurnPerDay, creditRunwayDays: r.creditRunwayDays,
         quality: r.qualityScore, score: r.score, weight: r.weight,
         initialChoices: shares.counts.get(r.member) ?? 0,
       })),
@@ -745,4 +822,4 @@ async function server(input) {
 
 export default { id: PROVIDER, server };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

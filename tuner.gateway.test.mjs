@@ -28,12 +28,42 @@ test('onProvider 未知 provider 不压', async () => {
 });
 
 test('大输入按比例留余量（5%），以防估算低估', async () => {
-  // 估 140k 输入：余量取 7k 而非 2048，room 应明显小于 limit - 140k - 2048
   const body = { model: 'deepseek-v4.1-flash', max_tokens: 384000, messages: [{ role: 'user', content: 'x'.repeat(140000 * 4) }] };
   const ctx = { provider: { ID: 'caic-metapi', Model: 'deepseek-v4.1-flash' } };
   const out = await onProvider(body, ctx);
   assert.ok(out && out.max_tokens < 384000, 'should clamp');
   assert.ok(out.max_tokens <= 524288 - 140000 - 7000 + 2, `5% margin, got ${out.max_tokens}`);
+});
+
+test('tools 定义与 tool_calls 参数计入输入估算（2026-12-22 漏数致 400）', async () => {
+  // pi 的请求带 ~40KB tools（≈10k tokens）+ 大 tool 参数；旧估算器只数
+  // messages.content，140k 输入估成 133k → 判“装得下”不压顶 → 上游 400
+  const tools = Array.from({ length: 20 }, (_, i) => ({
+    type: 'function',
+    function: { name: `tool_${i}`, description: 'd'.repeat(1000), parameters: { type: 'object', properties: { a: { type: 'string', description: 'x'.repeat(500) } } } },
+  }));
+  const body = {
+    model: 'deepseek-v4.1-flash',
+    max_tokens: 383999,
+    messages: [
+      { role: 'user', content: 'x'.repeat(200000) },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'y'.repeat(160000) }) } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'z'.repeat(160000) },
+    ],
+    tools,
+  };
+  const ctx = { provider: { ID: 'caic-metapi', Model: 'deepseek-v4.1-flash' } };
+  const out = await onProvider(body, ctx);
+  assert.ok(out && out.max_tokens < 383999, `tools/tool_calls 必须计入估算，got ${out && out.max_tokens}`);
+  // 旧估算器会得出 （200k+160k+160k+40k)/4 ≈ 140k → room ≈ 377k < 383999 也会压… 用真漏洞场景：
+  // 只靠 messages.content 估算时，tools 的 40k 字不计 → 少 ~10k tokens
+  const withTools = {
+    model: 'deepseek-v4.1-flash', max_tokens: 383999,
+    messages: [{ role: 'user', content: 'x'.repeat(4 * 130000) }],
+    tools,
+  };
+  const out2 = await onProvider(withTools, ctx);
+  assert.ok(out2 && out2.max_tokens < 383999, `只有 tools 是大头时也必须压，got ${out2 && out2.max_tokens}`);
 });
 
 test('onUsage k/m 后缀（jarvisai 270k）+ group/ 跳过', async () => {

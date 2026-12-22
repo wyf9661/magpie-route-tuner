@@ -15,8 +15,7 @@
 import { LIMITS as BASE_RAW } from "./tuner-limits.mjs";
 
 const BASE = BASE_RAW ?? {};  // { provider: { model: limit } }
-const learned = new Map();    // onUsage 实时学到的，"pid/model" -> limit
-let saidFirst = false;        // 每进程只报一次首调，便于确认 onProvider 真被调了
+const learned = new Map();    // onUsage 实时学到的，"pid/model" -> limit（注意：moejs 模块状态按请求隔离，不跨请求存活；持久学习在 hooks 写回的 tuner-limits.mjs）
 
 const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
 
@@ -43,10 +42,14 @@ function parseContextRefusal(msg) {
   return window > 0 ? { window } : null;
 }
 
+// 递归数整个 body 的文本：messages.content 之外，**tools 定义、tool_calls 参数、
+// tool_use 的 input、tool_result 的 content、system/instructions** 都算输入——上游
+// 计的就是这些。2026-12-22 实测：pi 的请求带 ~40KB tools（≈10k tokens），漏掉它们
+// 使 140k 输入估成 133k，判“装得下”不压顶 → 上游照旧 400。图片（data URL / base64）
+// 按一张 4800 tokens 算，不把几 MB 的 base64 当文本。
 function estimateInputTokens(body) {
   let cjk = 0, other = 0;
   const count = (s) => {
-    if (typeof s !== "string") return;
     for (let i = 0; i < s.length; i++) {
       const c = s.charCodeAt(i);
       if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
@@ -54,19 +57,23 @@ function estimateInputTokens(body) {
       else other++;
     }
   };
-  const msgs = Array.isArray(body && body.messages) ? body.messages : [];
-  for (const m of msgs) {
-    const c = m && m.content;
-    if (typeof c === "string") count(c);
-    else if (Array.isArray(c)) for (const part of c) {
-      if (typeof part === "string") count(part);
-      else if (part && typeof part === "object") { count(part.text); if (part.type === "image" || part.type === "image_url") other += 4800; }
+  const walk = (v, depth) => {
+    if (v === null || v === undefined || depth > 14) return;
+    if (typeof v === "string") {
+      if (v.startsWith("data:")) other += 4800 * 4; // 内联图片不按文本算
+      else count(v);
+      return;
     }
-    other += 16;
-  }
-  if (typeof (body && body.system) === "string") count(body.system);
-  if (Array.isArray(body && body.system)) for (const s of body.system) count(s && s.text);
-  if (body && body.input !== undefined) other += JSON.stringify(body.input).length;
+    if (typeof v === "number" || typeof v === "boolean") { other += 1; return; }
+    if (Array.isArray(v)) { other += 1; for (const x of v) walk(x, depth + 1); return; }
+    if (typeof v === "object") {
+      const t = v.type;
+      if (t === "image" || t === "image_url" || t === "input_image" || t === "image_url_delta") { other += 4800 * 4; return; }
+      if (typeof v.url === "string" && v.url.startsWith("data:")) { other += 4800 * 4; return; }
+      for (const k of Object.keys(v)) { other += 1; walk(v[k], depth + 1); }
+    }
+  };
+  walk(body, 0);
   return Math.ceil(cjk + other / 4);
 }
 
@@ -109,11 +116,6 @@ export function onProvider(body, ctx) {
     const prov = ctx && ctx.provider;
     const pid = prov && (prov.ID ?? prov.id ?? prov);
     const model = (prov && (prov.Model ?? prov.model)) || (body && body.model);
-    if (!saidFirst) {
-      saidFirst = true;
-      const n = Object.values(BASE).reduce((k, m) => k + Object.keys(m || {}).length, 0);
-      console.log(`[route-tuner] onProvider 首调 ${pid}/${model} limits=${Object.keys(BASE).length} provider/${n} model`);
-    }
     if (!pid || !model) return;
     const limit = limitFor(String(pid), String(model));
     if (!(limit > 0)) return;
@@ -121,6 +123,13 @@ export function onProvider(body, ctx) {
     if (out !== body) {
       console.log(`[route-tuner] onProvider 压顶 ${pid}/${model} max_tokens → ${out.max_tokens ?? out.max_completion_tokens}（limit ${limit}）`);
       return out;
+    }
+    // 临界诊断：输入估到窗口一半以上却没压顶时记一笔，方便和上游报的真实
+    // 输入数对照（2026-12-22 那次就是漏数 tools → 低估 → 不压 → 400）。
+    const est = estimateInputTokens(body);
+    if (est > limit * 0.5) {
+      const asked = Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0);
+      console.log(`[route-tuner] onProvider 未压 ${pid}/${model} 估输入≈${est} asked=${asked || "-"} limit=${limit}（装得下）`);
     }
   } catch { /* 尽力而为 */ }
 }

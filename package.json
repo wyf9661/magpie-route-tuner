@@ -1,16 +1,15 @@
 {
   "name": "magpie-route-tuner",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
-  "main": "./index.mjs",
-  "exports": { ".": "./index.mjs", "./server": "./index.mjs" },
-  "license": "MIT",
-  "keywords": ["magpie", "routing", "weight", "plugin"],
   "magpie": {
     "name": "路由调优",
+    "hooks": "./tuner.hooks.js",
     "summary": {
-      "zh": "按质量、余额、价格给自动组算权重，交给 magpie 的 routing=weight 分发；临期额度优先保障。不参与转发、不改源码。",
-      "en": "Scores each routing group's members by quality, balance and price, and applies magpie's routing=weight. No proxying, no source changes."
+      "zh": "按质量、余额、价格给自动组算权重，交给 magpie 的 routing=weight 分发；临期额度优先保障；从站点 400 学每站每模型的上下文极限，发送前压 max_tokens，学到即回写 contexts，不用手配。不参与转发、不改源码。",
+      "en": "Scores each routing group's members by quality, balance and price, and applies magpie's routing=weight. Near-expiry quota is guaranteed. Learns each site's real context limit from its 400s, clamps max_tokens before sending, and writes learned limits back to context config. No proxying, no source changes."
     }
-  }
+  },
+  "license": "MIT",
+  "keywords": ["magpie", "routing", "weight", "plugin", "hooks", "context"]
 }

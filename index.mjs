@@ -74,6 +74,9 @@ const DEFAULTS = {
   secondaryMax: 1.25,
   balanceRefUsd: 20,
   expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, hardPriority: false, manual: [] },
+  // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
+  // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
+  contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
   skipProviders: [],
   onlyGroups: [],
   dryRun: false,
@@ -123,6 +126,7 @@ function withDefaults(cfg) {
     .map(([key, value]) => [key, clamp(finite(value, DEFAULTS.metrics.weights[key] ?? 0), 0, 1)]));
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
+  merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
   merged.lowBalanceRunwayDays = clamp(finite(merged.lowBalanceRunwayDays, DEFAULTS.lowBalanceRunwayDays), 0, 3650);
   merged.creditFloor = Math.max(0, finite(merged.creditFloor, DEFAULTS.creditFloor));
@@ -503,6 +507,140 @@ async function loadExpiring(paths, cfg) {
 }
 
 // ---------------------------------------------------------------------------
+// 上下文极限：从 400 学每站真实上限，发送前压 max_tokens
+// ---------------------------------------------------------------------------
+// 拒绝报文里的 window 就是站点对该模型的真实上限——插件学它，不用手配 contexts。
+// 正则与 magpie gateway 的 tooLongRe / windowAndPrompt 同源（gateway.go:7309）。
+const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
+
+// 从拒绝报文解析窗口（该模型上限）与提示词规模（报文给了才有）。
+function parseContextRefusal(msg) {
+  const text = String(msg ?? "");
+  if (!text || !CONTEXT_REFUSAL_RE.test(text)) return null;
+  // Anthropic："input length and max_tokens exceed context limit: 197202 + 21333 > 200000"
+  const anthro = text.match(/input length and .{0,3}max_tokens.{0,3} exceed context limit:\s*(\d+)\s*\+\s*\d+\s*>\s*(\d+)/i);
+  if (anthro) return { window: Number(anthro[2]), prompt: Number(anthro[1]) };
+  let window = 0;
+  const w = text.match(/maximum context length is[^\d]{0,12}(\d+)/i)
+    || text.match(/maximum (?:allowed )?(?:input |prompt )?(?:length|context|tokens?)[^\d]{0,12}(\d+)/i)
+    || text.match(/context (?:window|length)[^\d]{0,12}(\d+)/i)
+    || text.match(/prompt is too long:\s*[\d,]+\s*tokens?\s*>\s*(\d+)/i)
+    || text.match(/(\d+)\s*(?:tokens)?\s*maximum/i);
+  if (w) window = Number(w[1]);
+  let prompt = null;
+  const p = text.match(/(?:your prompt contains at least|prompt token count of)\s*([\d,]+)/i)
+    || text.match(/prompt is too long:\s*([\d,]+)/i)
+    || text.match(/\((\d+) in the messages,/i);
+  if (p) prompt = Number(String(p[1]).replace(/,/g, ""));
+  return window > 0 ? { window, prompt } : null;
+}
+
+function isContextRefusal(msg) { return CONTEXT_REFUSAL_RE.test(String(msg ?? "")); }
+
+// onProvider 拿不到 magpie 的精确输入计数。CJK 约 1 token/字、其余约 4 字符/token，
+// 偏高估，再减 marginTokens——宁可多压一点，不放一发放过去再吃 400。
+function estimateInputTokens(body) {
+  let cjk = 0, other = 0;
+  const count = (s) => {
+    if (typeof s !== "string") return;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
+        || (c >= 0x3000 && c <= 0x303f) || (c >= 0x3040 && c <= 0x30ff) || (c >= 0xac00 && c <= 0xd7af)) cjk++;
+      else other++;
+    }
+  };
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    const c = m?.content;
+    if (typeof c === "string") count(c);
+    else if (Array.isArray(c)) for (const part of c) {
+      if (typeof part === "string") count(part);
+      else if (part && typeof part === "object") { count(part.text); if (part.type === "image" || part.type === "image_url") other += 4800; }
+    }
+    other += 16; // 每消息开销
+  }
+  count(typeof body?.system === "string" ? body.system : "");
+  if (Array.isArray(body?.system)) for (const s of body.system) count(s?.text);
+  if (body?.input !== undefined) other += JSON.stringify(body.input).length;
+  return Math.ceil(cjk + other / 4);
+}
+
+// 学一行用量：400/413/422 + 拒绝报文可解析 → 记下该站该模型的上限。
+function learnContextRow(row, index, state) {
+  const status = Number(row?.status);
+  if (status !== 400 && status !== 413 && status !== 422) return false;
+  const parsed = parseContextRefusal(row?.err ?? row?.error ?? row?.message ?? "");
+  if (!parsed?.window) return false;
+  const pid = resolvePid(row?.observedProvider ?? row?.provider, index);
+  const model = row?.served ?? row?.model;
+  if (!pid || !model || String(model).startsWith("group/")) return false;
+  state.contexts ??= {};
+  state.contexts[pid] ??= {};
+  const cur = state.contexts[pid][model] ?? {};
+  const now = Date.now();
+  state.contexts[pid][model] = {
+    limit: parsed.window, prompt: parsed.prompt ?? null,
+    samples: (cur.samples ?? 0) + 1, firstAt: cur.firstAt ?? now, updatedAt: now,
+    written: cur.written ?? null,
+  };
+  return true;
+}
+
+function learnContexts(rows, index, state) {
+  let n = 0;
+  for (const r of rows ?? []) if (learnContextRow(r, index, state)) n++;
+  return n;
+}
+
+// 发送前压顶：onProvider 已知目标 provider，估输入，max_tokens + 输入超过学到的
+// 上限就压到装得下。报文里没写 max_tokens 的不动（站点默认输出，交给 magpie 的
+// reactive 路径兜底）。
+function enforceContextBody(body, providerId, model, state, cfg) {
+  if (!body || typeof body !== "object") return body;
+  const limits = state?.contexts?.[providerId];
+  if (!limits) return body;
+  const key = limits[model] !== undefined ? model : (String(model).includes("/") ? String(model).split("/").pop() : null);
+  const info = key ? limits[key] : null;
+  const limit = info?.limit;
+  if (!(limit > 0)) return body;
+  const c = cfg?.contexts ?? {};
+  const margin = Number.isFinite(Number(c.marginTokens)) ? Number(c.marginTokens) : 2048;
+  const floor = Number.isFinite(Number(c.minReplyTokens)) ? Number(c.minReplyTokens) : 1024;
+  const input = estimateInputTokens(body);
+  const room = Math.floor(limit - input - margin);
+  if (room < floor) return body; // 输入自己就吃满窗口，压了也没意义
+  let changed = false;
+  const out = { ...body };
+  for (const field of ["max_tokens", "max_completion_tokens"]) {
+    const asked = Number(out[field]);
+    if (Number.isFinite(asked) && asked > room) { out[field] = Math.max(floor, room); changed = true; }
+  }
+  return changed ? out : body;
+}
+
+// 回写：学到的上限 → magpie model context <pid>/<model> <n>。只在变化时写，
+// 免得每 5 分钟打一遍 CLI。written 记上次写过的值。
+async function writeContextsBack(state, cfg, log) {
+  if (cfg?.contexts?.writeBack === false) return [];
+  const written = [];
+  for (const [pid, models] of Object.entries(state?.contexts ?? {})) {
+    for (const [model, info] of Object.entries(models ?? {})) {
+      const limit = info?.limit;
+      if (!(limit > 0) || info?.written === limit) continue;
+      try {
+        await runMagpie(["model", "context", `${pid}/${model}`, String(limit)], 20000);
+        info.written = limit;
+        written.push(`${pid}/${model}=${limit}`);
+      } catch (e) {
+        log?.(`context 回写失败 ${pid}/${model}: ${String(e?.message ?? e).slice(0, 80)}`);
+      }
+    }
+  }
+  return written;
+}
+
+// ---------------------------------------------------------------------------
 // 打分
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -755,71 +893,17 @@ async function releaseLease(lease) {
 }
 
 
-let timer = null;
-let running = false;
-
-async function server(input) {
-  const directory = typeof input?.directory === "string" && input.directory
-    ? input.directory
-    : join(process.env.HOME ?? "/root", ".config", "magpie");
-  const paths = pathsOf(directory);
-
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    let lease;
-    try {
-      const preflight = withDefaults(await readJson(paths.config, null));
-      if (preflight.enabled !== true) return;
-      if (preflight.dryRun === true) {
-        const state = (await readJson(paths.state, null)) ?? {};
-        await runOnce(paths, state);
-        return;
-      }
-      lease = await acquireLease(paths);
-      if (!lease) return;
-      const state = (await readJson(paths.state, null)) ?? {};
-      await runOnce(paths, state);
-    } catch (e) {
-      log("运行失败:", e.message);
-    } finally {
-      if (lease) await releaseLease(lease);
-      running = false;
-    }
-  };
-
-  if (!timer) {
-    const cfg = withDefaults(await readJson(paths.config, null));
-    const every = clamp(Number(cfg.intervalMinutes) || 5, 1, 120) * 60_000;
-    timer = setInterval(tick, every);
-    timer.unref?.();
-    setTimeout(tick, 45_000).unref?.();
-    log(`已加载，配置目录 ${paths.base}，每 ${every / 60000} 分钟算一次`);
-  }
-
-  return {
-    config: async (cfg) => {
-      cfg.provider ??= {};
-      cfg.provider[PROVIDER] ??= { name: "路由调优", npm: "@ai-sdk/openai-compatible", api: "", models: {} };
-    },
-    auth: {
-      provider: PROVIDER,
-      methods: [{
-        type: "api",
-        label: "无需登录（配置在 route-tuner/config.json）",
-        keyless: true,
-        authorize: async () => ({ type: "success", key: "route-tuner", metadata: {} }),
-      }],
-      loader: async () => ({ apiKey: "route-tuner", fetch: globalThis.fetch }),
-      usage: async () => {
-        const state = await readJson(paths.state, null);
-        return { windows: [], note: state?.lastRunAt ? `上次计算 ${state.lastRunAt}` : "尚未运行" };
-      },
-    },
-    provider: { id: PROVIDER, models: async () => ({}) },
-  };
-}
-
-export default { id: PROVIDER, server };
+// ---------------------------------------------------------------------------
+// 导出：tuner.hooks.js（gateway hooks 入口）复用这里的核心。
+// 后台 tick、onUsage/onProvider 钩子、组/别名 reconcile 都在 hooks 侧；本文件
+// 不再带 provider 入口（package.json 只留 magpie.hooks）→ 不进供应商列表。
+// ---------------------------------------------------------------------------
+export {
+  runOnce, acquireLease, releaseLease, pathsOf, withDefaults, readJson, writeJsonAtomic,
+  runMagpie, loadExpiring, readUsageRows, buildProviderIndex, resolvePid,
+  parseGroupsCli, parseGroupLive, applyGroup, usageStats,
+  learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
+  estimateInputTokens, enforceContextBody, writeContextsBack,
+};
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

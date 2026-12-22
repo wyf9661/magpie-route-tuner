@@ -27,6 +27,15 @@ test('onProvider 未知 provider 不压', async () => {
   assert.equal(await onProvider(body, ctx), undefined);
 });
 
+test('大输入按比例留余量（5%），以防估算低估', async () => {
+  // 估 140k 输入：余量取 7k 而非 2048，room 应明显小于 limit - 140k - 2048
+  const body = { model: 'deepseek-v4.1-flash', max_tokens: 384000, messages: [{ role: 'user', content: 'x'.repeat(140000 * 4) }] };
+  const ctx = { provider: { ID: 'caic-metapi', Model: 'deepseek-v4.1-flash' } };
+  const out = await onProvider(body, ctx);
+  assert.ok(out && out.max_tokens < 384000, 'should clamp');
+  assert.ok(out.max_tokens <= 524288 - 140000 - 7000 + 2, `5% margin, got ${out.max_tokens}`);
+});
+
 test('onUsage k/m 后缀（jarvisai 270k）+ group/ 跳过', async () => {
   onUsage({ status: 400, provider: 'jarvisai', model: 'gpt-6.1-sol', err: 'This conversation exceeds the context window (270k tokens per conversation).' });
   const ctx = { provider: { ID: 'jarvisai', Model: 'gpt-6.1-sol' } };

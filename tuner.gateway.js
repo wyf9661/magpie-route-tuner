@@ -90,7 +90,10 @@ function limitFor(pid, model) {
 function clampBody(body, limit) {
   if (!body || typeof body !== "object" || !(limit > 0)) return body;
   const input = estimateInputTokens(body);
-  const room = Math.floor(limit - input - MARGIN);
+  // 估算会低估：余量取 max(2048, 输入×5%)——140k 输入留 ~7k，才真能拦住
+  // “估算说装得下、实际总数仍超 524288”的 400。
+  const margin = Math.max(MARGIN, Math.ceil(input * 0.05));
+  const room = Math.floor(limit - input - margin);
   if (room < FLOOR) return body; // 输入自己就吃满窗口，压了也没意义
   let changed = false;
   const out = { ...body };

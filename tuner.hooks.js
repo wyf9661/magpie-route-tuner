@@ -106,6 +106,30 @@ function startTimer() {
 refreshCache().then(startTimer).catch(() => startTimer());
 
 // ---------------------------------------------------------------------------
+// onRequest：gateway hooks 的入口钩子（加载器强制要求导出）。供应商直连请求
+// （body.model = "provider/model"）在路由前就能压顶；组请求（auto/X）的目标
+// provider 要到 onProvider 才知道，这里跳过。
+// ---------------------------------------------------------------------------
+export function onRequest(body, ctx) {
+  try {
+    const cfg = cfgCache;
+    if (cfg?.contexts?.enabled === false || cfg?.contexts?.enforce === false) return;
+    const model = body?.model;
+    if (typeof model !== "string") return;
+    const slash = model.indexOf("/");
+    if (slash <= 0 || slash === model.length - 1) return;
+    const pid = model.slice(0, slash);
+    const sub = model.slice(slash + 1);
+    if (!stateCache?.contexts?.[pid]) return;
+    const out = enforceContextBody(body, pid, sub, stateCache, cfg);
+    if (out !== body) {
+      log(`context: ${pid}/${sub} max_tokens 压到 ${out.max_tokens ?? out.max_completion_tokens}（onRequest）`);
+      return out;
+    }
+  } catch { /* 尽力而为 */ }
+}
+
+// ---------------------------------------------------------------------------
 // onUsage：请求落账时实时学上下文上限
 // ---------------------------------------------------------------------------
 export async function onUsage(row) {

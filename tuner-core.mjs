@@ -73,7 +73,7 @@ const DEFAULTS = {
   health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
-  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, hardPriority: false, manual: [] },
+  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
@@ -486,8 +486,21 @@ async function loadCredits(paths, cfg, index, usageRows) {
   return out;
 }
 
+// 「临时额度 $4.0118」或「临时额度 $10.79 · 近期到期 $4.01」→ {available, expiring}。
+// 网关把 per-site usage 的临时额度窗口写进 quotas.json，display 是这两种格式之一。
+function parseTempQuotaDisplay(display) {
+  const text = String(display ?? "");
+  const nums = [...text.matchAll(/(\d+(?:\.\d+)?)/g)].map((m) => Number(m[1])).filter((n) => Number.isFinite(n));
+  if (!nums.length) return null;
+  const available = nums[0];
+  const expiring = /近期到期/.test(text) && nums.length > 1 ? nums[1] : available;
+  return { available, expiring };
+}
+
 async function loadExpiring(paths, cfg) {
   const out = [];
+  const seenPid = new Set();
+  // (1) newapi-checkin state.json 的 tempQuota（非 nativeProvider 站，5 分钟轮询落盘）
   const st = await readJson(paths.checkin, null);
   for (const acc of Object.values(st?.accounts ?? {})) {
     const tq = acc?.tempQuota;
@@ -497,11 +510,32 @@ async function loadExpiring(paths, cfg) {
     const at = Date.parse(tq.expiresAt);
     if (!Number.isFinite(at) || at < Date.now()) continue;
     const usd = Number(tq.expiringAvailableUsd ?? tq.availableUsd ?? 0);
-    if (usd > 0) out.push({ providerId: acc.providerId, usd, expiresAt: at });
+    if (usd > 0) {
+      out.push({ providerId: acc.providerId, usd, available: Number(tq.availableUsd ?? usd), expiresAt: at });
+      seenPid.add(acc.providerId);
+    }
   }
+  // (2) 网关 quotas.json 的「临时额度」窗口（nativeProvider 站——igrok 这类站被 newapi-checkin
+  //     的轮询跳过、state.json 里没有，但网关轮询 per-site usage 把额度写进了 quotas.json）。
+  const q = await readJson(paths.quotas, null);
+  for (const entry of Object.values(q ?? {})) {
+    const quota = entry?.quota;
+    const provider = quota?.provider;
+    if (!provider || seenPid.has(provider)) continue;
+    if (!isFreshQuota(entry, Date.now())) continue;
+    const win = (quota.windows ?? []).find((w) => /临时额度/.test(String(w?.name ?? "")));
+    if (!win) continue;
+    const parsed = parseTempQuotaDisplay(win.display);
+    if (!parsed || !(parsed.expiring > 0)) continue;
+    const at = Date.parse(win.resetsAt ?? "");
+    if (!Number.isFinite(at) || at < Date.now()) continue;
+    out.push({ providerId: provider, usd: parsed.expiring, available: parsed.available, expiresAt: at });
+    seenPid.add(provider);
+  }
+  // (3) 手工
   for (const e of cfg.expiring?.manual ?? []) {
     const at = Date.parse(e.expiresAt);
-    if (Number.isFinite(at) && at > Date.now()) out.push({ providerId: e.providerId, usd: Number(e.usd ?? 0), expiresAt: at });
+    if (Number.isFinite(at) && at > Date.now()) out.push({ providerId: e.providerId, usd: Number(e.usd ?? 0), available: Number(e.usd ?? 0), expiresAt: at });
   }
   return out;
 }
@@ -912,6 +946,7 @@ export {
   parseGroupsCli, parseGroupLive, applyGroup, usageStats,
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
+  parseTempQuotaDisplay,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

@@ -203,6 +203,11 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
   const high = clamp(Math.round(cfg.minWeight*cfg.maxRatio),1,1000);
   const warmupSuccesses = Math.max(1, Math.floor(Number(cfg.warmupSuccesses ?? 3)));
   const warmupMaxRatio = Math.max(1, Number(cfg.warmupMaxRatio ?? 2));
+  // 临时额度快用完（available < stopUsd 且未过期）→ 成员压到 minWeight，别再往那儿调。
+  const stopUsd = Number(cfg.expiring?.stopUsd ?? 0);
+  const depletedTemp = stopUsd > 0
+    ? new Set((expiring ?? []).filter((e) => Number.isFinite(e.available) && e.available < stopUsd && e.expiresAt > now).map((e) => e.providerId))
+    : null;
   for (const r of rows) {
     if (!r.available) r.weight=1;
     else if (!normal.has(r) || r.okCount === 0) {
@@ -222,6 +227,8 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     // Low balance is a ceiling, never a promotion: a failed/untested member
     // keeps its probe weight while a healthy member is capped at minWeight.
     if (r.lowBalance && r.weight > cfg.minWeight) r.weight=clamp(Math.round(cfg.minWeight),1,1000);
+    // 临时额度见底同理是封顶：有临时额度的站快用完了就不值得再往它调。
+    if (depletedTemp?.has(r.pid) && r.weight > cfg.minWeight) r.weight=clamp(Math.round(cfg.minWeight),1,1000);
     r.baseWeight = r.weight;
   }
   // Only independent, attributed initial selections can drive feedback. Count

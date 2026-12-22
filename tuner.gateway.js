@@ -119,17 +119,19 @@ export function onProvider(body, ctx) {
     if (!pid || !model) return;
     const limit = limitFor(String(pid), String(model));
     if (!(limit > 0)) return;
+    const asked = Number(body && (body.max_tokens ?? body.max_completion_tokens));
+    const est = estimateInputTokens(body);
     const out = clampBody(body, limit);
     if (out !== body) {
-      console.log(`[route-tuner] onProvider 压顶 ${pid}/${model} max_tokens → ${out.max_tokens ?? out.max_completion_tokens}（limit ${limit}）`);
+      console.log(`[route-tuner] onProvider 压顶 ${pid}/${model} max_tokens → ${out.max_tokens ?? out.max_completion_tokens}（limit ${limit}, est ${est}, asked ${Number.isFinite(asked) ? asked : "-"}）`);
       return out;
     }
-    // 临界诊断：输入估到窗口一半以上却没压顶时记一笔，方便和上游报的真实
-    // 输入数对照（2026-12-22 那次就是漏数 tools → 低估 → 不压 → 400）。
-    const est = estimateInputTokens(body);
-    if (est > limit * 0.5) {
-      const asked = Number(body?.max_tokens ?? body?.max_completion_tokens ?? 0);
-      console.log(`[route-tuner] onProvider 未压 ${pid}/${model} 估输入≈${est} asked=${asked || "-"} limit=${limit}（装得下）`);
+    // 决定级诊断：客户端要的 max_tokens 很大（> limit 40%）却没压顶时记一笔，
+    // 直接看到 est / room 才能区分“估少了”和“根本没走到这里”。
+    if (Number.isFinite(asked) && asked > limit * 0.4) {
+      const margin = Math.max(MARGIN, Math.ceil(est * 0.05));
+      const room = Math.floor(limit - est - margin);
+      console.log(`[route-tuner] onProvider 未压 ${pid}/${model} asked=${asked} est=${est} room=${room} limit=${limit}`);
     }
   } catch { /* 尽力而为 */ }
 }

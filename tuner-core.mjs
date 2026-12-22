@@ -499,6 +499,23 @@ function parseTempQuotaDisplay(display) {
   return { available, expiring };
 }
 
+// 单次调用成本（USD）：近期该 provider 成功调用的 (in + out + cache_read×0.1 +
+// cache_write×1.25) token 均量 × 倍率 / quotaPerUsd。cache 读 ~0.1x、写 ~1.25x 是
+// newapi 计费惯例。给「临时额度不够一次调用就停」定阈值，比固定值贴得住各站真实单价。
+const CACHE_READ_FACTOR = 0.1, CACHE_WRITE_FACTOR = 1.25, DEFAULT_QUOTA_PER_USD = 500000, STOP_FLOOR = 0.02;
+
+function estimateCallCost(rows, providerId, rate) {
+  const mine = (rows ?? []).filter((r) => String(r?.provider ?? "") === providerId && Number(r?.status) === 200);
+  if (!mine.length) return 0;
+  let sum = 0;
+  for (const r of mine) {
+    sum += (Number(r?.in) || 0) + (Number(r?.out) || 0)
+      + (Number(r?.cache_read) || 0) * CACHE_READ_FACTOR
+      + (Number(r?.cache_write) || 0) * CACHE_WRITE_FACTOR;
+  }
+  return (sum / mine.length) * (Number(rate) || 1) / DEFAULT_QUOTA_PER_USD;
+}
+
 async function loadExpiring(paths, cfg) {
   const out = [];
   const seenPid = new Set();
@@ -528,11 +545,19 @@ async function loadExpiring(paths, cfg) {
     const win = (quota.windows ?? []).find((w) => /临时额度/.test(String(w?.name ?? "")));
     if (!win) continue;
     const parsed = parseTempQuotaDisplay(win.display);
-    if (!parsed || !(parsed.expiring > 0)) continue;
+    if (!parsed) continue;
     const at = Date.parse(win.resetsAt ?? "");
-    if (!Number.isFinite(at) || at < Date.now()) continue;
-    out.push({ providerId: provider, usd: parsed.expiring, available: parsed.available, expiresAt: at });
-    seenPid.add(provider);
+    const live = Number.isFinite(at) && at > Date.now();
+    if (parsed.expiring > 0 && live) {
+      // 活跃额度 → 优先级（boost/hardPriority）+ 耗尽检测
+      out.push({ providerId: provider, usd: parsed.expiring, available: parsed.available, expiresAt: at });
+      seenPid.add(provider);
+    } else if (parsed.available < (cfg.expiring?.stopUsd ?? 0.3)) {
+      // 耗尽态（$0 / 无到期时间）：不进优先级，只喂 depletedTemp 停调——哨兵
+      // expiresAt 让它过 >now 检查，临时额度见底就不再去扣永久额度
+      out.push({ providerId: provider, usd: 0, available: parsed.available, expiresAt: live ? at : Date.now() + 1 });
+      seenPid.add(provider);
+    }
   }
   // (3) 手工
   for (const e of cfg.expiring?.manual ?? []) {
@@ -779,6 +804,9 @@ async function runOnce(paths, state) {
   const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
+  // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
+  // 「一次调用」就停，不留到 0 去扣永久额度。
+  for (const e of expiring) e.stopUsd = Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1));
 
   workingState.applied ??= {};
   workingState.overrides ??= {};
@@ -989,7 +1017,7 @@ export {
   parseGroupsCli, parseGroupLive, applyGroup, usageStats,
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
-  parseTempQuotaDisplay, reconcileManaged, groupNeedsChange,
+  parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

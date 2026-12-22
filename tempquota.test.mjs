@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseTempQuotaDisplay, loadExpiring, pathsOf, withDefaults } from './tuner-core.mjs';
+import { parseTempQuotaDisplay, loadExpiring, pathsOf, withDefaults, estimateCallCost } from './tuner-core.mjs';
 import { scoreGroup } from './scoring.mjs';
 
 test('parseTempQuotaDisplay: 两种 display 格式', () => {
@@ -88,4 +88,37 @@ test('scoreGroup: stopUsd=0 关闭停调（见底也不压）', () => {
   // 单成员组没有对比基线，但 stopUsd=0 时 depletedTemp 为空 → 不因临时额度被压
   const dep = rows.find((r) => r.pid === 'depleted');
   assert.ok(dep.weight >= baseCfg.minWeight);
+});
+
+test('estimateCallCost: token 均量 × 倍率 / quotaPerUsd，非 200 不计', () => {
+  const rows = [
+    { provider: 'igrok', status: 200, in: 717, out: 3798, cache_read: 343040, cache_write: 0 },
+    { provider: 'igrok', status: 200, in: 100, out: 200, cache_read: 0, cache_write: 0 },
+    { provider: 'igrok', status: 400, in: 99999, out: 99999 },
+  ];
+  // 第一条 717+3798+343040×0.1=38819；第二条 300；均 (38819+300)/2=19559.5
+  // × rate 1 / 500000 ≈ 0.0391
+  const cost = estimateCallCost(rows, 'igrok', 1);
+  assert.ok(cost > 0.038 && cost < 0.040, `got ${cost}`);
+  assert.equal(estimateCallCost([], 'igrok', 1), 0);
+});
+
+test('loadExpiring: 耗尽态（$0 / resetsAt None）收进列表喂停调', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const now = Date.now();
+  const quotas = {
+    'igrok/x · 95': { at: new Date(now).toISOString(), quota: { provider: 'igrok', windows: [
+      { name: '临时额度', display: '$0.00', resetsAt: null },
+    ] } },
+  };
+  await writeFile(join(dir, 'quotas.json'), JSON.stringify(quotas));
+  await writeFile(join(dir, 'newapi-checkin', 'state.json'), JSON.stringify({ accounts: {} }));
+  const out = await loadExpiring(pathsOf(dir), withDefaults(null));
+  const ig = out.find((e) => e.providerId === 'igrok');
+  assert.ok(ig, '耗尽态 igrok 应进列表');
+  assert.equal(ig.available, 0);
+  assert.equal(ig.usd, 0, '耗尽态 usd=0（不进优先级）');
+  assert.ok(ig.expiresAt > now, '哨兵 expiresAt 应过 >now 检查');
 });

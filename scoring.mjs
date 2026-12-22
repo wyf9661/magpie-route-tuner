@@ -203,10 +203,11 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
   const high = clamp(Math.round(cfg.minWeight*cfg.maxRatio),1,1000);
   const warmupSuccesses = Math.max(1, Math.floor(Number(cfg.warmupSuccesses ?? 3)));
   const warmupMaxRatio = Math.max(1, Number(cfg.warmupMaxRatio ?? 2));
-  // 临时额度快用完（available < stopUsd 且未过期）→ 成员压到 minWeight，别再往那儿调。
+  // 临时额度快用完（available < 该条目阈值 stopUsd 且未过期）→ 成员压到 minWeight。
+  // 阈值优先用条目自带的 stopUsd（runOnce 按单次调用成本算的），回落到全局 stopUsd。
   const stopUsd = Number(cfg.expiring?.stopUsd ?? 0);
   const depletedTemp = stopUsd > 0
-    ? new Set((expiring ?? []).filter((e) => Number.isFinite(e.available) && e.available < stopUsd && e.expiresAt > now).map((e) => e.providerId))
+    ? new Set((expiring ?? []).filter((e) => Number.isFinite(e.available) && e.available < (e.stopUsd ?? stopUsd) && e.expiresAt > now).map((e) => e.providerId))
     : null;
   for (const r of rows) {
     if (!r.available) r.weight=1;

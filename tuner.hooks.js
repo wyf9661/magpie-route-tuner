@@ -12,7 +12,7 @@
 // 包里没有 provider 入口（package.json 只有 magpie.hooks/magpie.gateway）→
 // GatewayOnly → 不出现在供应商列表。
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,6 +28,7 @@ function configDirectory() {
 }
 const paths = pathsOf(configDirectory());
 const limitsPath = fileURLToPath(new URL("./tuner-limits.mjs", import.meta.url));
+const gatewayPath = fileURLToPath(new URL("./tuner.gateway.js", import.meta.url));
 
 // 内存缓存：onRequest 热路径用。tick 与学习时刷新。
 let cfgCache = null;
@@ -42,6 +43,11 @@ async function refreshCache() {
 
 // 学到的极限写成 tuner-limits.mjs，供 tuner.gateway.js（moejs）import。
 // moejs 没有 fs，只能编译期读这份；站点上下文窗口稳定，插件重载即刷新。
+// 学到的极限写成 tuner-limits.mjs（本地状态，gitignore，不进仓库），供 tuner.gateway.js
+// （moejs）import。moejs 没有 fs，只能编译期读这份；而 middleware 的重编译只由 stamp
+// 触发、stamp 只跟踪中间件文件本身的 modTime——所以值变了就 bump tuner.gateway.js 的
+// mtime，让 stamp 变化、middleware 重编译拿到新极限。
+let lastLimitsJson = null;
 async function writeLimitsModule(state) {
   const limits = {};
   for (const [pid, models] of Object.entries(state?.contexts ?? {})) {
@@ -49,9 +55,15 @@ async function writeLimitsModule(state) {
       if (info?.limit > 0) { (limits[pid] ??= {})[model] = info.limit; }
     }
   }
-  const src = "// 由 tuner.hooks.js 每轮回写（moejs 无 fs，只能 import 这份）。勿手改。\n"
-    + "export const LIMITS = " + JSON.stringify(limits, null, 2) + ";\n";
+  const json = JSON.stringify(limits, null, 2);
+  const src = "// 由 tuner.hooks.js 每轮回写（moejs 无 fs，只能 import 这份）。本地状态，不进仓库。\n"
+    + "export const LIMITS = " + json + ";\n";
   await writeFile(limitsPath, src, "utf8");
+  if (json !== lastLimitsJson) {
+    lastLimitsJson = json;
+    const now = new Date();
+    await utimes(gatewayPath, now, now); // stamp 变 → middleware 重编译
+  }
   return limits;
 }
 
@@ -122,7 +134,12 @@ function startTimer() {
   setTimeout(tick, 45_000).unref?.();
   log(`已加载（hooks），配置目录 ${paths.base}，每 ${every / 60000} 分钟算一次`);
 }
-refreshCache().then(startTimer).catch(() => startTimer());
+// 加载即写一份 limits（有 state 用 state、没有就空）：首次安装时 middleware 编译期要
+// import 这份，先有它才不至于编译失败；值有变化再 bump mtime 触发重编译。
+refreshCache()
+  .then(async () => { try { await writeLimitsModule(stateCache); } catch { /* 还没 state */ } })
+  .then(startTimer)
+  .catch(() => startTimer());
 
 // ---------------------------------------------------------------------------
 // onRequest：gateway hooks 入口钩子。供应商直连请求路由前压顶；组请求/直连路由

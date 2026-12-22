@@ -7,7 +7,7 @@
 // 包里没有 provider 入口（package.json 只留 magpie.hooks）→ GatewayOnly →
 // 不出现在供应商列表。hooks 模块随 Bun 宿主启动即加载，模块级 setInterval 常驻。
 //
-// 权重计算、打分、临期、余额、上下文学习/执行的核心都在 index.mjs；这里只做
+// 权重计算、打分、临期、余额、上下文学习/执行的核心都在 tuner-core.mjs；这里只做
 // 接线：tick、钩子、内存缓存。onProvider 每请求每 provider 触发，不能每次打盘，
 // 所以 cfg/state/index 走内存缓存，tick 与 onUsage 学习时刷新。
 
@@ -17,7 +17,7 @@ import {
   pathsOf, withDefaults, readJson, writeJsonAtomic,
   runOnce, acquireLease, releaseLease, readUsageRows, buildProviderIndex,
   learnContexts, learnContextRow, enforceContextBody, writeContextsBack,
-} from "./index.mjs";
+} from "./tuner-core.mjs";
 
 const log = (...a) => console.log("[route-tuner]", ...a);
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   parseContextRefusal, isContextRefusal, estimateInputTokens,
   learnContextRow, learnContexts, enforceContextBody,
-} from './index.mjs';
+} from './tuner-core.mjs';
 
 // 用户那条真实报错（CAIC-Metapi / deepseek-v4.1-flash）
 const USER_ERR = "CAIC-Metapi: [upstream:/v1/chat/completions] Upstream returned HTTP 400: This model's maximum context length is 524288 tokens. However, you requested 383999 output tokens and your prompt contains at least 140290 input tokens, for a total of at least 524289 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=140290)";
@@ -29,6 +29,13 @@ test('parseContextRefusal: maximum context length is N tokens', () => {
 test('parseContextRefusal: prompt is too long N > M', () => {
   const r = parseContextRefusal('This prompt is too long: 150000 tokens > 131072 maximum');
   assert.equal(r.window, 131072);
+});
+
+test('parseContextRefusal: k/m 后缀（jarvisai 270k → 270000）', () => {
+  const r = parseContextRefusal('This conversation exceeds the context window (270k tokens per conversation). Type /compact or /new.');
+  assert.equal(r.window, 270000);
+  const m = parseContextRefusal('maximum context length is 1m tokens');
+  assert.equal(m.window, 1000000);
 });
 
 test('parseContextRefusal: 非上下文错误 → null', () => {

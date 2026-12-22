@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { scoreGroup } from './scoring.mjs';
-import { __test } from './index.mjs';
+import { __test } from './tuner-core.mjs';
 const cfg={minWeight:8,maxRatio:3,restingWeight:4,gamma:.6,priorSamples:4,balanceScale:.35,balanceMinFactor:.6,balanceMaxFactor:1.4,lowBalanceUsd:1,warmupSuccesses:3,warmupMaxRatio:2,exponents:{quality:1,balance:1,price:1},metrics:{minSamples:5,weights:{ttft:0,firstText:0,duration:0,endToEnd:0,speed:0}},health:{minSamples:5,minSuccessRate:.75,failureStreak:3},feedback:{enabled:false,minSamples:40,strength:.3},expiring:{minUsd:.3,boostHours:24,boost:2},secondaryMax:1.25};
 const good={n:100,ok:100,calls:100,okCount:100,samples:[],failures:0};
 const empty={n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};

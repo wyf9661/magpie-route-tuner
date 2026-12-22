@@ -517,16 +517,24 @@ const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is 
 function parseContextRefusal(msg) {
   const text = String(msg ?? "");
   if (!text || !CONTEXT_REFUSAL_RE.test(text)) return null;
+  // k/m 后缀："270k" → 270000、"1.5m" → 1500000（jarvisai 的 "270k tokens" 曾学成 270）
+  const num = (s, suffix) => {
+    let n = Number(String(s ?? "").replace(/,/g, ""));
+    if (!Number.isFinite(n)) return 0;
+    if (/k/i.test(suffix ?? "")) n *= 1000;
+    else if (/m/i.test(suffix ?? "")) n *= 1_000_000;
+    return Math.round(n);
+  };
   // Anthropic："input length and max_tokens exceed context limit: 197202 + 21333 > 200000"
   const anthro = text.match(/input length and .{0,3}max_tokens.{0,3} exceed context limit:\s*(\d+)\s*\+\s*\d+\s*>\s*(\d+)/i);
-  if (anthro) return { window: Number(anthro[2]), prompt: Number(anthro[1]) };
+  if (anthro) return { window: num(anthro[2]), prompt: num(anthro[1]) };
   let window = 0;
-  const w = text.match(/maximum context length is[^\d]{0,12}(\d+)/i)
-    || text.match(/maximum (?:allowed )?(?:input |prompt )?(?:length|context|tokens?)[^\d]{0,12}(\d+)/i)
-    || text.match(/context (?:window|length)[^\d]{0,12}(\d+)/i)
-    || text.match(/prompt is too long:\s*[\d,]+\s*tokens?\s*>\s*(\d+)/i)
-    || text.match(/(\d+)\s*(?:tokens)?\s*maximum/i);
-  if (w) window = Number(w[1]);
+  const w = text.match(/maximum context length is[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
+    || text.match(/maximum (?:allowed )?(?:input |prompt )?(?:length|context|tokens?)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
+    || text.match(/context (?:window|length)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
+    || text.match(/prompt is too long:\s*[\d,]+\s*tokens?\s*>\s*(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
+    || text.match(/(\d+(?:\.\d+)?)\s*(?:tokens)?\s*maximum/i);
+  if (w) window = num(w[1], w[2]);
   let prompt = null;
   const p = text.match(/(?:your prompt contains at least|prompt token count of)\s*([\d,]+)/i)
     || text.match(/prompt is too long:\s*([\d,]+)/i)

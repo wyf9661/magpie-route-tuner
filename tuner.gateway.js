@@ -7,21 +7,16 @@
 // moejs 没有定时器、没有 fs/child_process：后台 tick、文件 I/O、magpie CLI 都在
 // tuner.hooks.js（Bun 宿主）那边。这里只能 import 纯 JS 模块。
 //
-// limits 用动态 import + 优雅降级：tuner-limits.mjs 是本地状态（gitignore，更新或
-// 首次安装时可能还没生成）。静态 import 会让整个 middleware 编译失败（"didn't load"），
-// 动态 import 拿不到就空着（不压顶、不报错），等 hooks 写好文件、下次重编译自然生效。
+// limits 用**静态** import：tuner-limits.mjs 现在随包提交一个空 stub（tuner.hooks.js
+// 每轮回写真值 + bump 本文件 mtime 触发重编译），所以文件永远存在、编译不会挂。
+// 2026-12-22 实测：动态 `import()` 在 moejs 运行时不可靠（1.6.0 起 onProvider 再没压过顶，
+// 而 1.4.0 静态 import 时代是正常压的），且抛错会被 catch 静默吞掉 → 永不压顶、零日志。
 // ctx.provider 是对象 {ID, Name, Account, Model}（run.go Tried 注入），不是字符串。
+import { LIMITS as BASE_RAW } from "./tuner-limits.mjs";
 
-let BASE = {};             // 动态 import 填入的 { provider: { model: limit } }
-let limitsLoaded = false;
-const learned = new Map(); // onUsage 实时学到的，"pid/model" -> limit
-
-async function ensureLimits() {
-  if (limitsLoaded) return;
-  limitsLoaded = true;
-  try { BASE = (await import("./tuner-limits.mjs")).LIMITS ?? {}; }
-  catch { BASE = {}; } // 还没生成，本轮不压顶；hooks 写好 + 下次重编译即生效
-}
+const BASE = BASE_RAW ?? {};  // { provider: { model: limit } }
+const learned = new Map();    // onUsage 实时学到的，"pid/model" -> limit
+let saidFirst = false;        // 每进程只报一次首调，便于确认 onProvider 真被调了
 
 const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
 
@@ -106,12 +101,16 @@ function clampBody(body, limit) {
   return changed ? out : body;
 }
 
-export async function onProvider(body, ctx) {
+export function onProvider(body, ctx) {
   try {
-    await ensureLimits();
     const prov = ctx && ctx.provider;
     const pid = prov && (prov.ID ?? prov.id ?? prov);
     const model = (prov && (prov.Model ?? prov.model)) || (body && body.model);
+    if (!saidFirst) {
+      saidFirst = true;
+      const n = Object.values(BASE).reduce((k, m) => k + Object.keys(m || {}).length, 0);
+      console.log(`[route-tuner] onProvider 首调 ${pid}/${model} limits=${Object.keys(BASE).length} provider/${n} model`);
+    }
     if (!pid || !model) return;
     const limit = limitFor(String(pid), String(model));
     if (!(limit > 0)) return;

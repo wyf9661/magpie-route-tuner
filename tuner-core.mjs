@@ -77,6 +77,7 @@ const DEFAULTS = {
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
+  manage: { groups: {}, aliases: {} },
   skipProviders: [],
   onlyGroups: [],
   dryRun: false,
@@ -127,6 +128,7 @@ function withDefaults(cfg) {
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
+  merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
   merged.lowBalanceRunwayDays = clamp(finite(merged.lowBalanceRunwayDays, DEFAULTS.lowBalanceRunwayDays), 0, 3650);
   merged.creditFloor = Math.max(0, finite(merged.creditFloor, DEFAULTS.creditFloor));
@@ -698,6 +700,47 @@ async function applyGroup(cliId, routing, weights, members, stays) {
   await runMagpie(args, 30000);
 }
 
+// 组要不要动：成员（顺序+内容）、routing、stays 任一不同才动，避免每 5 分钟空写。
+function groupNeedsChange(cur, spec) {
+  const models = (spec?.models ?? []).filter(Boolean);
+  if (!models.length) return false;
+  const curMembers = cur?.members ?? [];
+  const sameMembers = curMembers.length === models.length && curMembers.every((m, i) => m === models[i]);
+  const sameRouting = !spec.routing || cur?.routing === spec.routing;
+  const sameStays = !spec.stays || cur?.stays === spec.stays;
+  return !(sameMembers && sameRouting && sameStays);
+}
+
+// 配置驱动 reconcile：把 config.manage 里声明的组/别名对齐到 magpie。
+// 读现状 → diff → 变了才 group add/set / model name，没变不动。跑在 tick 里（Bun 侧有 CLI）。
+async function reconcileManaged(paths, cfg, log) {
+  const manage = cfg?.manage ?? {};
+  const report = { groups: 0, aliases: 0 };
+  for (const [id, spec] of Object.entries(manage.groups ?? {})) {
+    const models = (spec?.models ?? []).filter(Boolean);
+    if (!models.length) continue;
+    let cur = { members: [], routing: null, stays: null };
+    try { cur = parseGroupLive(await runMagpie(["group", id], 30000)); } catch { /* 新组 */ }
+    if (!groupNeedsChange(cur, spec)) continue;
+    const args = ["group"];
+    const isNew = !cur.members?.length;
+    if (isNew) args.push("add", spec.note || id, `models=${models.join(",")}`);
+    else args.push("set", id, `models=${models.join(",")}`);
+    if (spec.routing) args.push(`routing=${spec.routing}`);
+    if (spec.stays) args.push(`stays=${spec.stays}`);
+    try { await runMagpie(args, 30000); report.groups++; log(`manage: 组 ${id} 已${isNew ? "创建" : "更新"}（${models.length} 个成员）`); }
+    catch (e) { log(`manage: 组 ${id} 失败: ${e?.message ?? e}`); }
+  }
+  for (const [target, alias] of Object.entries(manage.aliases ?? {})) {
+    let curName = null;
+    try { curName = (await runMagpie(["model", "name", target], 20000)).trim(); } catch { /* 读不到当没命名 */ }
+    if (curName === alias) continue;
+    try { await runMagpie(["model", "name", target, alias], 20000); report.aliases++; log(`manage: 别名 ${target} → ${alias}`); }
+    catch (e) { log(`manage: 别名 ${target} 失败: ${e?.message ?? e}`); }
+  }
+  return report;
+}
+
 async function runOnce(paths, state) {
   const raw = await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
@@ -946,7 +989,7 @@ export {
   parseGroupsCli, parseGroupLive, applyGroup, usageStats,
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
-  parseTempQuotaDisplay,
+  parseTempQuotaDisplay, reconcileManaged, groupNeedsChange,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };

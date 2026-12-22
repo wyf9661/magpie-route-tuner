@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import {
   pathsOf, withDefaults, readJson, writeJsonAtomic,
   runOnce, acquireLease, releaseLease, readUsageRows, buildProviderIndex,
-  learnContexts, learnContextRow, enforceContextBody, writeContextsBack,
+  learnContexts, learnContextRow, enforceContextBody, writeContextsBack, reconcileManaged,
 } from "./tuner-core.mjs";
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -118,6 +118,7 @@ async function tick() {
     const state = (await readJson(paths.state, null)) ?? {};
     await runOnce(paths, state);
     await contextRound(false);
+    await reconcileManaged(paths, cfgCache, log);
   } catch (e) {
     log("tick 失败:", e?.message ?? e);
   } finally {

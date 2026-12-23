@@ -27,12 +27,30 @@ test('onProvider 未知 provider 不压', async () => {
   assert.equal(await onProvider(body, ctx), undefined);
 });
 
-test('大输入按比例留余量（5%），以防估算低估', async () => {
+test('大输入按比例留余量（8%），以防估算低估', async () => {
   const body = { model: 'deepseek-v4.1-flash', max_tokens: 384000, messages: [{ role: 'user', content: 'x'.repeat(140000 * 4) }] };
   const ctx = { provider: { ID: 'caic-metapi', Model: 'deepseek-v4.1-flash' } };
   const out = await onProvider(body, ctx);
   assert.ok(out && out.max_tokens < 384000, 'should clamp');
-  assert.ok(out.max_tokens <= 524288 - 140000 - 7000 + 2, `5% margin, got ${out.max_tokens}`);
+  assert.ok(out.max_tokens <= 524288 - 140000 - 7000 + 2, `8% margin, got ${out.max_tokens}`);
+});
+
+test('09:26 真实 400 回归：est 314590 对实际 330321，压完必须留够余量', async () => {
+  // 实测：4 字符/token 估出 314590，上游实际 330321（1.05×）；5% 余量被吃光，
+  // 压到 193968 后 330321+193968=524289 超 1 token → 400。
+  // 现在：除数 3.6 + 余量 8% → est ≈ 349544，room ≈ 524288-349544-27964 = 146780，
+  // 实际 330321 + 146780 = 477101 < 524288 ✓（留 47k 安全边）。
+  const tools = Array.from({ length: 20 }, (_, i) => ({
+    type: 'function', function: { name: `t${i}`, description: 'd'.repeat(1000), parameters: { type: 'object', properties: { a: { type: 'string', description: 'x'.repeat(500) } } } },
+  }));
+  // 构造一个真实规模的请求：旧估算器会得出 ≈314590 输入
+  const body = { model: 'deepseek-v4.1-flash', max_tokens: 384000, tools,
+    messages: [{ role: 'user', content: 'x'.repeat(1_132_000) }] };
+  const ctx = { provider: { ID: 'caic-metapi', Model: 'deepseek-v4.1-flash' } };
+  const out = await onProvider(body, ctx);
+  assert.ok(out && out.max_tokens < 384000, 'should clamp');
+  const actualInput = 330321; // 上游报的真实值
+  assert.ok(actualInput + out.max_tokens <= 524288, `压后总和 ${actualInput + out.max_tokens} 必须 <= 524288`);
 });
 
 test('tools 定义与 tool_calls 参数计入输入估算（2026-12-22 漏数致 400）', async () => {

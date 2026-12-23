@@ -74,10 +74,15 @@ function estimateInputTokens(body) {
     }
   };
   walk(body, 0);
-  return Math.ceil(cjk + other / 4);
+  // 3.6 字符/token，不是 4：2026-12-23 四条 400 反推 est 系统性低估 5%（实际 = 1.05×est），
+  // pi 的 JSON/代码密集请求实测 ~3.8 字符/token。低估会让压顶压不够 → 照旧 400。
+  return Math.ceil(cjk + other / 3.6);
 }
 
 const MARGIN = 2048, FLOOR = 1024;
+
+// 余量：max(2048, 估算输入×8%)。5% 被系统性低估吃光（实际 1.05×est）→ 8% 才有真余量。
+function marginFor(est) { return Math.max(MARGIN, Math.ceil(est * 0.08)); }
 
 function limitFor(pid, model) {
   const live = learned.get(pid + "/" + model);
@@ -97,16 +102,15 @@ function limitFor(pid, model) {
 function clampBody(body, limit) {
   if (!body || typeof body !== "object" || !(limit > 0)) return body;
   const input = estimateInputTokens(body);
-  // 估算会低估：余量取 max(2048, 输入×5%)——140k 输入留 ~7k，才真能拦住
-  // “估算说装得下、实际总数仍超 524288”的 400。
-  const margin = Math.max(MARGIN, Math.ceil(input * 0.05));
-  const room = Math.floor(limit - input - margin);
-  if (room < FLOOR) return body; // 输入自己就吃满窗口，压了也没意义
+  const room = Math.floor(limit - input - marginFor(input));
+  // 输入快吃满窗口（room < FLOOR）也要压：压到 FLOOR 是唯一还行的做法，
+  // 原样返回等于直接让上游 400（09:31:07 那条 476k 输入就是这样）。
+  const cap = room < FLOOR ? FLOOR : room;
   let changed = false;
   const out = { ...body };
   for (const field of ["max_tokens", "max_completion_tokens"]) {
     const asked = Number(out[field]);
-    if (Number.isFinite(asked) && asked > room) { out[field] = Math.max(FLOOR, room); changed = true; }
+    if (Number.isFinite(asked) && asked > cap) { out[field] = cap; changed = true; }
   }
   return changed ? out : body;
 }
@@ -129,8 +133,7 @@ export function onProvider(body, ctx) {
     // 决定级诊断：客户端要的 max_tokens 很大（> limit 40%）却没压顶时记一笔，
     // 直接看到 est / room 才能区分“估少了”和“根本没走到这里”。
     if (Number.isFinite(asked) && asked > limit * 0.4) {
-      const margin = Math.max(MARGIN, Math.ceil(est * 0.05));
-      const room = Math.floor(limit - est - margin);
+      const room = Math.floor(limit - est - marginFor(est));
       console.log(`[route-tuner] onProvider 未压 ${pid}/${model} asked=${asked} est=${est} room=${room} limit=${limit}`);
     }
   } catch { /* 尽力而为 */ }

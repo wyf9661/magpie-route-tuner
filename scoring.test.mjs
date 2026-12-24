@@ -266,3 +266,46 @@ test('loadServedModels reads the page state, picks and the plugin listing as a v
   assert.deepEqual(old,[]);
  } finally { await rm(dir,{recursive:true,force:true}); }
 });
+
+test('sameModelId matches magpie auto-group merging',()=>{
+ assert.equal(__test.sameModelId('anthropic/claude-sonnet-5'),'claude-sonnet-5');
+ assert.equal(__test.sameModelId('claude-opus-5.5'),'claude-opus-5-5');
+ assert.equal(__test.sameModelId('claude-opus-5-5-20260801'),'claude-opus-5-5');
+ assert.equal(__test.sameModelId('deepseek-v4p1'),'deepseek-v4-1');
+ assert.equal(__test.sameModelId('deepseek-v4-1-flash-260910'),'deepseek-v4-1-flash');
+ assert.equal(__test.sameModelId('GPT-6 Sol'),'gpt-6-sol');
+ assert.equal(__test.sameModelId('models/gemini-3-pro@20260101'),'gemini-3-pro');
+ assert.equal(__test.sameModelId('qwen3-2507'),'qwen3-2507');
+ assert.equal(__test.sameModelId('gpt-4o-2024-08-06'),'gpt-4o-2024-08-06');
+});
+test('missingServedMembers lists providers exposing the group model but absent from the group',()=>{
+ const now=Date.now();
+ const mk=(on,extra={})=>({models:new Set(on.length?on:['x']),modelsLower:new Set(on.map(s=>s.toLowerCase())),on:new Set(on),ready:true,off:false,fetched:now,extra:new Set(),extraLower:new Set(),...extra});
+ const served=new Map([
+  ['caic-metapi',mk(['gpt-6-sol'])],
+  ['xingchi',mk(['gpt-6-sol','other'])],
+  ['keyruo',mk(['gpt-6-sol'])],
+  ['unexposed',mk([])],
+  ['offprov',mk(['gpt-6-sol'],{off:true})],
+  ['oldprov',mk(['gpt-6-sol'],{fetched:now-48*3600_000})],
+ ]);
+ const group={members:['caic-metapi/gpt-6-sol','agentrouter/gpt-6-sol']};
+ const out=__test.missingServedMembers(group,served,now,24*3600_000);
+ assert.deepEqual(out.map(s=>s.member).sort(),['keyruo/gpt-6-sol','xingchi/gpt-6-sol']);
+ // 拼写不同也能归到同一个组
+ const served2=new Map([['a',mk(['Claude-Opus-5.5'])] ]);
+ const out2=__test.missingServedMembers({members:['b/claude-opus-5-5']},served2,now,24*3600_000);
+ assert.deepEqual(out2.map(s=>s.member),['a/Claude-Opus-5.5']);
+ // 组里混着两种模型键时不乱补
+ const out3=__test.missingServedMembers({members:['a/m1','b/m2']},served2,now,24*3600_000);
+ assert.deepEqual(out3,[]);
+});
+test('watchDecision confirms only members seen in two consecutive rounds within the gap',()=>{
+ const t0=500000;
+ const first=__test.watchDecision(undefined,[{member:'p/m'}],t0);
+ assert.deepEqual(first.ready,[]);
+ const second=__test.watchDecision(first.watch,[{member:'p/m'}],t0+60000);
+ assert.deepEqual(second.ready,['p/m']);
+ const late=__test.watchDecision(first.watch,[{member:'p/m'}],t0+40*60_000);
+ assert.deepEqual(late.ready,[]);
+});

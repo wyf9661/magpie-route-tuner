@@ -82,6 +82,7 @@ const DEFAULTS = {
   onlyGroups: [],
   dryRun: false,
   pruneStale: true,
+  addMissing: true,
   staleProviderListMaxHours: 24,
   rates: {},
   balances: {},
@@ -294,9 +295,16 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
     if (!p?.id) continue;
     const models = modelIdsOf(p.models);
     if (!models.size) continue;
+    // on = magpie 此刻暴露（served）给 agent 的模型：状态里每个模型对象自带 on。
+    // 补成员（add-sync）只用它，不用 Available 全表——没暴露的模型加了也会被网关跳过。
+    const on = new Set();
+    for (const m of p.models ?? []) {
+      if (m && typeof m === "object" && m.on === true && typeof m.id === "string" && m.id) on.add(m.id);
+    }
     map.set(p.id, {
       models,
       modelsLower: lowerSet(models),
+      on,
       ready: p.ready !== false,
       off: p.off === true,
       fetched: Date.parse(p.fetched ?? "") || 0,
@@ -365,15 +373,73 @@ function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
   return out;
 }
 
-// 连续两轮（中间不能隔太久：watch 带时间戳，隔了 maxGapMs 就作废）都看到同一成员不在
-// provider 的模型清单里才摘：插件重载/列表刷新到一半的单轮缺失只记着不动。
-function stalePruneDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000) {
+// 连续两轮（中间不能隔太久：watch 带时间戳，隔了 maxGapMs 就作废）都看到同一批成员
+// 才动手：插件重载/列表刷新到一半的单轮变化只记着不动。
+function watchDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000) {
   const prevMembers = Array.isArray(watch?.members) ? watch.members : [];
   const prevAt = Number(watch?.at);
   const fresh = prevMembers.length > 0 && Number.isFinite(prevAt) && now - prevAt <= maxGapMs;
   const prev = new Set(fresh ? prevMembers : []);
   const current = found.map((s) => s.member);
-  return { prune: current.filter((m) => prev.has(m)), watch: { at: now, members: current } };
+  return { ready: current.filter((m) => prev.has(m)), watch: { at: now, members: current } };
+}
+
+function stalePruneDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000) {
+  const { ready, watch: next } = watchDecision(watch, found, now, maxGapMs);
+  return { prune: ready, watch: next };
+}
+
+// magpie 自动组按 sameModel 归并（见 magpie-ref internal/provider/group.go sameModel）：
+// 小写、去 vendor 前缀、数字间的 . / p 换成 -、空白/_/- 并成 -、去快照日期后缀。
+function snapshotDate(s) {
+  if (!/^[0-9]+$/.test(s)) return false;
+  if (s.length === 8 && s.startsWith("20")) return true;
+  if (s.length === 6) {
+    const yy = Number(s.slice(0, 2)), mm = Number(s.slice(2, 4)), dd = Number(s.slice(4, 6));
+    return yy >= 23 && yy <= 39 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31;
+  }
+  return false;
+}
+
+function sameModelId(id) {
+  let k = String(id ?? "").toLowerCase().trim();
+  const slash = k.lastIndexOf("/");
+  if (slash >= 0) k = k.slice(slash + 1);
+  k = k.replace(/[\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000_-]+/g, "-").replace(/^-+|-+$/g, "");
+  const b = [...k];
+  for (let i = 1; i + 1 < b.length; i++) {
+    if ((b[i] === "." || b[i] === "p") && b[i - 1] >= "0" && b[i - 1] <= "9" && b[i + 1] >= "0" && b[i + 1] <= "9") b[i] = "-";
+  }
+  k = b.join("");
+  const m = k.match(/^(.*)[-@]([0-9]+)$/);
+  if (m && m[1] && snapshotDate(m[2])) k = m[1];
+  return k;
+}
+
+// 组里有模型但缺了当前正在暴露它的 provider：首轮自动组存成 stored 组后 magpie 不再从
+// 派生表里长新成员（buildGroupsIn 跳过同 id 的 foundGroups），所以由这里补。只用
+// state 的 on 列表（= agent 真能选到的模型），要求 provider ready/未 off/清单新鲜。
+function missingServedMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
+  const keys = new Set();
+  const havePids = new Set();
+  for (const member of group?.members ?? []) {
+    const parsed = memberModelOf(member);
+    if (!parsed) continue;
+    havePids.add(parsed.pid);
+    keys.add(sameModelId(parsed.model));
+  }
+  if (keys.size !== 1) return [];
+  const key = [...keys][0];
+  const out = [];
+  for (const [pid, info] of served ?? []) {
+    if (havePids.has(pid)) continue;
+    if (!info || !info.ready || info.off || !info.on?.size) continue;
+    if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
+    for (const model of info.on) {
+      if (sameModelId(model) === key) { out.push({ member: `${pid}/${model}`, pid, model }); break; }
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -952,7 +1018,7 @@ async function runOnce(paths, state) {
   const only = new Set(cfg.onlyGroups ?? []);
   const skip = new Set(cfg.skipProviders ?? []);
 
-  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, skipped: 0 };
+  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0 };
   const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
   const servedModels = cfg.pruneStale === false ? null : await loadServedModels(paths);
   if (cfg.pruneStale !== false && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员");
@@ -1014,6 +1080,36 @@ async function runOnce(paths, state) {
             g.members = g.members.filter((m) => !dropped.includes(m));
             g.unavailable = new Set([...(g.unavailable ?? [])].filter((m) => !dropped.includes(m)));
             if (g.members.length < 2) { report.skipped++; continue; }
+          }
+        }
+      }
+    }
+
+    // 供应商新暴露了本组模型但还不在成员里：连续两轮确认后 models+= 补进来。
+    // 只补自动组；手动组/用户自己的组不动。
+    if (cfg.addMissing !== false && servedModels?.size && g.cliId.startsWith("auto/")) {
+      workingState.addWatch ??= {};
+      const nowAdded = Date.now();
+      const missing = missingServedMembers(g, servedModels, nowAdded, listMaxAgeMs)
+        .filter((s) => !skip.has(s.pid));
+      const { ready, watch } = watchDecision(workingState.addWatch[g.cliId], missing, nowAdded);
+      if (watch.members.length) workingState.addWatch[g.cliId] = watch;
+      else delete workingState.addWatch[g.cliId];
+      if (ready.length) {
+        if (cfg.dryRun) {
+          log(`[dry-run] ${g.cliId}: 将补入新暴露成员 ${ready.join(",")}`);
+          g.members = [...g.members, ...ready];
+        } else {
+          try {
+            await runMagpie(["group", "set", g.cliId, `models+=${ready.join(",")}`], 30000);
+            g.members = [...g.members, ...ready];
+            const w = workingState.addWatch?.[g.cliId];
+            if (w?.members) w.members = w.members.filter((m) => !ready.includes(m));
+            if (w && !w.members?.length) delete workingState.addWatch[g.cliId];
+            report.added++;
+            log(`${g.cliId}: 补入新暴露成员 ${ready.join(",")}（provider 当前模型清单已暴露此模型）`);
+          } catch (e) {
+            log(`${g.cliId}: 补入新暴露成员失败 ${e?.message ?? e}`);
           }
         }
       }
@@ -1148,7 +1244,7 @@ async function runOnce(paths, state) {
   workingState.lastRunAt = new Date().toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
-  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，跳过 ${report.skipped}`);
+  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}`);
   return report;
 }
 
@@ -1210,4 +1306,4 @@ export {
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers };

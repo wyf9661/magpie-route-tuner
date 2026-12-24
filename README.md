@@ -77,6 +77,18 @@ correction = clamp((目标份额 / 实际份额)^strength, 0.8, 1.25)   # streng
   的组只记日志不删组。
 - 配置：`pruneStale`（默认 `true`）、`staleProviderListMaxHours`（默认 24）。
 
+### 反向：新暴露的成员（补入）
+
+自动组一旦被写权重就成 stored 组，magpie 不再从派生表里给它长新成员
+（`buildGroupsIn` 跳过同 id 的 `foundGroups`）；供应商后来新暴露了本组模型时，
+`route-tuner` 每轮对比 `providers-state.json` 里各 provider 的 `on` 模型
+（= 已暴露给 agent 的模型，不是 Available 全表）、按 magpie 的 `sameModel` 归并规则
+（小写、去 vendor 前缀、数字间 `.`/`p`→`-`、空白/`_`/`-` 并成 `-`、去快照日期后缀）
+匹配组内模型，缺的 provider 连续两轮确认后 `magpie group set <id> models+=<member>`
+补进来（只补 `auto/*` 组，跳过 `skipProviders`；要求 provider ready、未 off、
+清单新鲜）。新成员第一轮按未测试成员拿 `minWeight` 探针权重。
+配置：`addMissing`（默认 `true`）。
+
 ## 健康判定与恢复
 
 `degraded` 需要 `calls >= health.minSamples`（默认 5），且满足下面任一条：
@@ -143,6 +155,7 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
   "skipProviders": [],
   "onlyGroups": [],
   "pruneStale": true,               // 摘除上游已下线的自动组成员（见上）
+  "addMissing": true,               // 补入供应商新暴露的自动组成员（见上）
   "staleProviderListMaxHours": 24,  // provider 模型清单 fetched 超过这么久的不用来判下线
   "rates": { "example": 0.05 },   // 覆盖自动读到的倍率（插件 provider 没有 · Nx 标签，可用这里手工指定）
   "balances": { "example": 12.5 },      // 覆盖自动读到的 USD 余额

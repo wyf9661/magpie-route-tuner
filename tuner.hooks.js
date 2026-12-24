@@ -110,6 +110,7 @@ async function tick() {
     if (cfgCache.dryRun === true) {
       const state = (await readJson(paths.state, null)) ?? {};
       await runOnce(paths, state);
+      stateCache = state;
       await contextRound(true);
       return;
     }
@@ -117,6 +118,10 @@ async function tick() {
     if (!lease) return;
     const state = (await readJson(paths.state, null)) ?? {};
     await runOnce(paths, state);
+    // contextRound 结束时把 stateCache 整份写回 state.json；stateCache 是 tick 开头
+    // refreshCache 读的旧快照，不换成 runOnce 刚改过的 state，会把本轮 applied 权重、
+    // shrinkWatch / staleWatch / lastReport 全盖回上一轮（甚至几天前）的值。
+    stateCache = state;
     await contextRound(false);
     await reconcileManaged(paths, cfgCache, log);
   } catch (e) {

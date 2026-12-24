@@ -980,34 +980,38 @@ async function runOnce(paths, state) {
       if (watch.members.length) workingState.staleWatch[g.cliId] = watch;
       else delete workingState.staleWatch[g.cliId];
       if (prune.length) {
-        let dropped = [];
-        if (cfg.dryRun) {
-          log(`[dry-run] ${g.cliId}: 将摘除已下线成员 ${prune.join(",")}`);
-          dropped = prune;
+        const remainingAll = g.members.filter((m) => !prune.includes(m));
+        if (remainingAll.length < 1) {
+          // magpie 不允许把组摘空（"a group needs a model in it"），留给用户自己 group rm。
+          log(`${g.cliId}: 成员全部已下线（${prune.join(",")}），保留组不动`);
         } else {
-          // 逐个摘：某个成员若是靠 pattern 在组里，magpie group set models-= 会拒掉它，
-          // 不能因此把整组的其他成员一起连坐。
-          for (const member of prune) {
-            try {
-              await dropGroupMembers(g.cliId, [member]);
-              dropped.push(member);
-            } catch (e) {
-              log(`${g.cliId}: 摘除 ${member} 失败 ${e?.message ?? e}`);
+          let dropped = [];
+          if (cfg.dryRun) {
+            log(`[dry-run] ${g.cliId}: 将摘除已下线成员 ${prune.join(",")}`);
+            dropped = prune;
+          } else {
+            // 逐个摘：某个成员若是靠 pattern 在组里，magpie group set models-= 会拒掉它，
+            // 不能因此把整组的其他成员一起连坐。
+            for (const member of prune) {
+              try {
+                await dropGroupMembers(g.cliId, [member]);
+                dropped.push(member);
+              } catch (e) {
+                log(`${g.cliId}: 摘除 ${member} 失败 ${e?.message ?? e}`);
+              }
+            }
+            if (dropped.length) {
+              const appliedWeights = workingState.applied?.[g.cliId]?.weights;
+              if (appliedWeights) for (const m of dropped) delete appliedWeights[m];
+              const w = workingState.staleWatch?.[g.cliId];
+              if (w?.members) w.members = w.members.filter((m) => !dropped.includes(m));
+              if (w && !w.members?.length) delete workingState.staleWatch[g.cliId];
+              report.pruned++;
+              log(`${g.cliId}: 摘除已下线成员 ${dropped.join(",")}（provider 当前模型清单已无此模型）`);
             }
           }
           if (dropped.length) {
-            const appliedWeights = workingState.applied?.[g.cliId]?.weights;
-            if (appliedWeights) for (const m of dropped) delete appliedWeights[m];
-            report.pruned++;
-            log(`${g.cliId}: 摘除已下线成员 ${dropped.join(",")}（provider 当前模型清单已无此模型）`);
-          }
-        }
-        if (dropped.length) {
-          const remaining = g.members.filter((m) => !dropped.includes(m));
-          if (remaining.length < 1) {
-            log(`${g.cliId}: 成员全部已下线（${dropped.join(",")}），保留组不动`);
-          } else {
-            g.members = remaining;
+            g.members = g.members.filter((m) => !dropped.includes(m));
             g.unavailable = new Set([...(g.unavailable ?? [])].filter((m) => !dropped.includes(m)));
             if (g.members.length < 2) { report.skipped++; continue; }
           }

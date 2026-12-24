@@ -169,3 +169,100 @@ test('a group whose members are all present is not held back',()=>{
  assert.equal(g.skip,false);
  assert.equal(g.watch,null);
 });
+
+test('parseGroupsCli keeps annotated members whose note has a middle dot',()=>{
+ const line='  DeepSeek V4.1 Flash   auto/deepseek-v4.1-flash   weight · stays turn   caic-metapi/deepseek-v4.1-flash · gugugaga/deepseek-v4.1-flash (not served: not exposed · magpie provider models gugugaga +deepseek-v4.1-flash) · agentrouter/deepseek-v4.1-flash';
+ const [g]=__test.parseGroupsCli(line);
+ assert.deepEqual(g.members,['caic-metapi/deepseek-v4.1-flash','gugugaga/deepseek-v4.1-flash','agentrouter/deepseek-v4.1-flash']);
+ assert.equal(g.unavailable.has('gugugaga/deepseek-v4.1-flash'),true);
+ assert.equal(g.unavailable.has('agentrouter/deepseek-v4.1-flash'),false);
+});
+test('parseGroupsCli keeps members whose note names an off site',()=>{
+ const line='  GPT-6.1 Sol   auto/gpt-6.1-sol   weight · stays turn   openminds/gpt-6.1-sol (not served: Sub2API · openminds.one is off) · good/gpt-6.1-sol';
+ const [g]=__test.parseGroupsCli(line);
+ assert.deepEqual(g.members,['openminds/gpt-6.1-sol','good/gpt-6.1-sol']);
+ assert.equal(g.unavailable.has('openminds/gpt-6.1-sol'),true);
+});
+test('staleMembers finds members a live provider no longer lists, skipping annotated and unknown ones',()=>{
+ const now=Date.now();
+ const served=new Map([
+  ['agentrouter',{models:new Set(['gemini-4-carbon']),ready:true,off:false,fetched:now-60000,source:'plugin'}],
+  ['gugugaga',{models:new Set(['deepseek-v4.1-flash']),ready:true,off:false,fetched:now-60000,source:'plugin'}],
+  ['offsite',{models:new Set(['x']),ready:true,off:true,fetched:now-60000,source:'state'}],
+  ['old',{models:new Set(['y']),ready:true,off:false,fetched:now-48*3600_000,source:'state'}],
+ ]);
+ const group={members:['agentrouter/deepseek-v4.1-flash','agentrouter/gemini-4-carbon','agentrouter/old-model:low','gugugaga/deepseek-v4.1-flash','gugugaga/deepseek-v4.1-flash:high','offsite/z','old/y','unknown/m','group/other'],unavailable:new Set(['gugugaga/deepseek-v4.1-flash'])};
+ const out=__test.staleMembers(group,served,now,24*3600_000);
+ assert.deepEqual(out.map(s=>s.member),['agentrouter/deepseek-v4.1-flash','agentrouter/old-model:low']);
+});
+test('stalePruneDecision waits for a second round before pruning and expires an old sighting',()=>{
+ const t0=1000000;
+ const first=__test.stalePruneDecision(undefined,[{member:'a/m'}],t0);
+ assert.deepEqual(first.prune,[]);
+ assert.deepEqual(first.watch.members,['a/m']);
+ const second=__test.stalePruneDecision(first.watch,[{member:'a/m'},{member:'b/n'}],t0+60000);
+ assert.deepEqual(second.prune,['a/m']);
+ assert.deepEqual(second.watch.members,['a/m','b/n']);
+ const clean=__test.stalePruneDecision(second.watch,[],t0+120000);
+ assert.deepEqual(clean.prune,[]);
+ assert.deepEqual(clean.watch.members,[]);
+ // 隔了超过 maxGapMs 的旧 watch 不算「连续两轮」
+ const stale=__test.stalePruneDecision(second.watch,[{member:'a/m'}],t0+60*60_000);
+ assert.deepEqual(stale.prune,[]);
+ assert.deepEqual(stale.watch.members,['a/m']);
+});
+test('memberModelOf strips stacked :effort and :fast suffixes',()=>{
+ assert.deepEqual(__test.memberModelOf('codex/gpt-6.1-sol:high:fast'),{pid:'codex',model:'gpt-6.1-sol',full:'gpt-6.1-sol:high:fast'});
+ assert.deepEqual(__test.memberModelOf('p/deepseek-r1:free'),{pid:'p',model:'deepseek-r1:free',full:'deepseek-r1:free'});
+ assert.deepEqual(__test.memberModelOf('p/m:low+high'),{pid:'p',model:'m',full:'m:low+high'});
+});
+test('staleMembers treats picks, plugin-listed models and case variants as still served',()=>{
+ const now=Date.now();
+ const statePath='/tmp/rt-served-test-'+process.pid+'.json';
+ return (async()=>{
+  const {writeFile,rm}=await import('node:fs/promises');
+  await writeFile(statePath,JSON.stringify({providers:{providers:[
+   {id:'agentrouter',models:['old-model'],ready:true,off:false,fetched:new Date(now-60000).toISOString()},
+   {id:'codex',models:['gpt-6.1-sol'],ready:true,off:false,fetched:new Date(now-60000).toISOString()},
+   {id:'picked',models:['listed-model'],ready:true,off:false,fetched:new Date(now-60000).toISOString()},
+  ]}}));
+  try {
+   const served=await __test.loadServedModels({stateCache:statePath});
+   // plugin listing is merged even a little stale: allow via extra list (paths.pluginProviders not given here)
+   const g1={members:['agentrouter/old-model','agentrouter/deepseek-v4.1-flash','agentrouter/new-listed'],unavailable:new Set()};
+   const served2=new Map(served);
+   served2.get('agentrouter').extra.add('new-listed');
+   served2.get('agentrouter').extraLower.add('new-listed');
+   const out=__test.staleMembers(g1,served2,now,24*3600_000);
+   assert.deepEqual(out.map(s=>s.member),['agentrouter/deepseek-v4.1-flash']);
+   const codex={members:['codex/GPT-6.1-Sol','codex/gpt-6.1-sol:high:fast'],unavailable:new Set()};
+   assert.deepEqual(__test.staleMembers(codex,served,now,24*3600_000),[]);
+  } finally { await rm(statePath,{force:true}); }
+ })();
+});
+test('loadServedModels reads the page state, picks and the plugin listing as a veto',async()=>{
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=await mkdtemp(join(tmpdir(),'rt-served-'));
+ try {
+  const statePath=join(dir,'providers-state.json');
+  const plugPath=join(dir,'plugin-providers.json');
+  const provPath=join(dir,'providers.json');
+  const now=new Date().toISOString();
+  await writeFile(statePath,JSON.stringify({providers:{providers:[
+   {id:'agentrouter',models:['old-model'],ready:true,off:false,fetched:now},
+   {id:'builtin',models:[{id:'m1'}],ready:true,off:false,fetched:now},
+  ]}}));
+  await writeFile(plugPath,JSON.stringify([{id:'agentrouter',models:[{id:'gemini-4-carbon'}]}]));
+  await writeFile(provPath,JSON.stringify({providers:[{id:'builtin',models:['pick-me']}]}));
+  const map=await __test.loadServedModels({stateCache:statePath,pluginProviders:plugPath,providers:provPath});
+  assert.deepEqual([...map.get('agentrouter').models],['old-model']);
+  assert.equal(map.get('agentrouter').extra.has('gemini-4-carbon'),true);
+  assert.equal(map.get('builtin').models.has('m1'),true);
+  assert.equal(map.get('builtin').extra.has('pick-me'),true);
+  // 旧 fetched 的 provider 不参与判定
+  const old=await __test.staleMembers({members:['builtin/m1'],unavailable:new Set()},map,Date.parse(now)+48*3600_000,24*3600_000);
+  assert.deepEqual(old,[]);
+ } finally { await rm(dir,{recursive:true,force:true}); }
+});

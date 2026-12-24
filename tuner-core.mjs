@@ -28,7 +28,7 @@
 //     creditBalances:{ "<provider>": 391 }, creditBurnRates:{ "<provider>": 430 } }
 // 状态 <magpie config>/route-tuner/state.json（已应用的权重、临期覆盖、倍率缓存）。
 
-import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -81,6 +81,8 @@ const DEFAULTS = {
   skipProviders: [],
   onlyGroups: [],
   dryRun: false,
+  pruneStale: true,
+  staleProviderListMaxHours: 24,
   rates: {},
   balances: {},
   creditBalances: {},
@@ -90,6 +92,9 @@ const DEFAULTS = {
 // ---------------------------------------------------------------------------
 // 文件
 // ---------------------------------------------------------------------------
+const providersStatePath = () => process.env.MAGPIE_PROVIDERS_STATE
+  || join(process.env.HOME ?? "/root", ".cache", "magpie", "providers-state.json");
+
 function pathsOf(directory) {
   const base = join(directory, "route-tuner");
   return {
@@ -99,6 +104,8 @@ function pathsOf(directory) {
     usage: join(directory, "usage.jsonl"),
     quotas: join(directory, "quotas.json"),
     providers: join(directory, "providers.json"),
+    pluginProviders: join(directory, "plugin-providers.json"),
+    stateCache: providersStatePath(),
     checkin: join(directory, "newapi-checkin", "state.json"),
     routing: join(directory, "routing"),
   };
@@ -163,6 +170,23 @@ function splitMember(raw) {
   return { id: m[1].trim(), available: !/not served|no member ready/i.test(m[2]) };
 }
 
+// Members are separated by · or →, but a member's note may hold one too
+// ("not served: not exposed · magpie provider models X +m"): split only
+// outside parentheses so annotated members are not cut in half and dropped.
+function splitTopLevel(text) {
+  const parts = [];
+  let buf = "";
+  let depth = 0;
+  for (const ch of String(text)) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if (depth === 0 && (ch === "·" || ch === "→")) { parts.push(buf); buf = ""; continue; }
+    buf += ch;
+  }
+  parts.push(buf);
+  return parts;
+}
+
 function parseGroupsCli(text) {
   const groups = [];
   for (const line of String(text).split("\n")) {
@@ -179,7 +203,7 @@ function parseGroupsCli(text) {
     const st = rest.match(/^·\s*stays\s+(\S+)\s*/i);
     if (st) { stays = st[1]; rest = rest.slice(st[0].length).trim(); }
     rest = rest.replace(/^no member ready\s*/i, "");
-    const parsed = rest.split(/\s*(?:·|→)\s*/).map(splitMember).filter((s) => MEMBER_RE.test(s.id));
+    const parsed = splitTopLevel(rest).map(splitMember).filter((s) => MEMBER_RE.test(s.id));
     groups.push({
       name,
       cliId,
@@ -239,6 +263,117 @@ function shrinkGuard(prevWeights, members, watch) {
   const key = [...missing].sort().join(",");
   if (watch === key) return { skip: false, missing, watch: null };
   return { skip: true, missing, watch: key };
+}
+
+// ---------------------------------------------------------------------------
+// 上游模型目录：每个 provider 此刻列了哪些模型
+// ---------------------------------------------------------------------------
+// magpie 把组里的 provider/model 一律解析成 served（留给 agent 临时写没列出的模型），
+// 所以上游把模型下掉后，旧成员还留在组里、权重照样把它选出来，请求到上游就报
+// "无可用渠道"。这里只认 magpie 页面状态缓存里每个 provider 的模型全表
+// （~/.cache/magpie/providers-state.json，providers[].models，带 ready/off/fetched，
+// 按每个 provider 自己的 fetched 新鲜度判）；config/plugin-providers.json 与
+// providers.json 的 picks 只用作「保守否决」：那两处还有这个模型就不摘，避免用一份
+// 更旧的清单把活成员判死。
+function modelIdsOf(list) {
+  const out = new Set();
+  for (const m of list ?? []) {
+    const id = typeof m === "string" ? m : m?.id;
+    if (typeof id === "string" && id) out.add(id);
+  }
+  return out;
+}
+
+const lowerSet = (set) => new Set([...(set ?? [])].map((id) => String(id).toLowerCase()));
+
+async function loadServedModels(paths, { now = Date.now() } = {}) {
+  const map = new Map();
+  const statePath = paths?.stateCache ?? providersStatePath();
+  const doc = await readJson(statePath, null);
+  for (const p of doc?.providers?.providers ?? []) {
+    if (!p?.id) continue;
+    const models = modelIdsOf(p.models);
+    if (!models.size) continue;
+    map.set(p.id, {
+      models,
+      modelsLower: lowerSet(models),
+      ready: p.ready !== false,
+      off: p.off === true,
+      fetched: Date.parse(p.fetched ?? "") || 0,
+      extra: new Set(),
+      extraLower: new Set(),
+    });
+  }
+  const addExtra = (pid, ids) => {
+    const info = map.get(pid);
+    if (!info) return;
+    for (const id of ids) if (typeof id === "string" && id) info.extra.add(id);
+    info.extraLower = lowerSet(info.extra);
+  };
+  // 用户挑过（picks）但供应商清单里没有的模型：magpie 照样暴露给 agent，不能当已下线摘掉。
+  const providersDoc = paths?.providers ? await readJson(paths.providers, null) : null;
+  for (const p of providersDoc?.providers ?? []) {
+    if (Array.isArray(p?.models)) addExtra(p.id, p.models);
+  }
+  const plug = paths?.pluginProviders ? await readJson(paths.pluginProviders, null) : null;
+  if (Array.isArray(plug)) {
+    for (const p of plug) if (p?.id) addExtra(p.id, modelIdsOf(p.models));
+  }
+  return map;
+}
+
+const MEMBER_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "fast"]);
+
+// 成员 id 可以带 ":" 后缀：:high（固定推理档）、:fast（快通道），还能叠加（a/m:high:fast）；
+// 从后往前剥掉这些 token，剩下的才是模型名。
+function memberModelOf(member) {
+  const text = String(member);
+  const slash = text.indexOf("/");
+  if (slash <= 0) return null;
+  const full = text.slice(slash + 1);
+  let model = full;
+  for (;;) {
+    const i = model.lastIndexOf(":");
+    if (i <= 0) break;
+    const tokens = model.slice(i + 1).toLowerCase().split("+");
+    if (!tokens.every((t) => MEMBER_EFFORTS.has(t))) break;
+    model = model.slice(0, i);
+  }
+  return { pid: text.slice(0, slash), model, full };
+}
+
+// 有 "(not served...)" 标注的成员（站点 off / 额度尽 / 模型未暴露）不在此列——
+// 那是临时状态，由权重 1 的探针逻辑处理；这里只找 magpie 仍当作 served 的成员。
+function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
+  const out = [];
+  for (const member of group?.members ?? []) {
+    if (member.startsWith("group/")) continue;
+    if (group.unavailable?.has(member)) continue;
+    const parsed = memberModelOf(member);
+    if (!parsed) continue;
+    const info = served?.get(parsed.pid);
+    if (!info || !info.ready || info.off || !info.models?.size) continue;
+    if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
+    const known = (id) => {
+      const lower = String(id).toLowerCase();
+      return info.models.has(id) || info.modelsLower?.has(lower)
+        || info.extra?.has(id) || info.extraLower?.has(lower);
+    };
+    if (known(parsed.full) || known(parsed.model)) continue;
+    out.push({ member, pid: parsed.pid, model: parsed.model });
+  }
+  return out;
+}
+
+// 连续两轮（中间不能隔太久：watch 带时间戳，隔了 maxGapMs 就作废）都看到同一成员不在
+// provider 的模型清单里才摘：插件重载/列表刷新到一半的单轮缺失只记着不动。
+function stalePruneDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000) {
+  const prevMembers = Array.isArray(watch?.members) ? watch.members : [];
+  const prevAt = Number(watch?.at);
+  const fresh = prevMembers.length > 0 && Number.isFinite(prevAt) && now - prevAt <= maxGapMs;
+  const prev = new Set(fresh ? prevMembers : []);
+  const current = found.map((s) => s.member);
+  return { prune: current.filter((m) => prev.has(m)), watch: { at: now, members: current } };
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +860,10 @@ async function applyGroup(cliId, routing, weights, members, stays) {
   await runMagpie(args, 30000);
 }
 
+async function dropGroupMembers(cliId, members) {
+  await runMagpie(["group", "set", cliId, `models-=${members.join(",")}`], 30000);
+}
+
 // 组要不要动：成员（顺序+内容）、routing、stays 任一不同才动，避免每 5 分钟空写。
 function groupNeedsChange(cur, spec) {
   const models = (spec?.models ?? []).filter(Boolean);
@@ -813,7 +952,10 @@ async function runOnce(paths, state) {
   const only = new Set(cfg.onlyGroups ?? []);
   const skip = new Set(cfg.skipProviders ?? []);
 
-  const report = { tuned: 0, unchanged: 0, overridden: 0, skipped: 0 };
+  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, skipped: 0 };
+  const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
+  const servedModels = cfg.pruneStale === false ? null : await loadServedModels(paths);
+  if (cfg.pruneStale !== false && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员");
   for (const g of groups) {
     if (g.members.length < 2) { report.skipped++; continue; }
     if (g.routing === "manual") { report.skipped++; continue; }
@@ -827,6 +969,50 @@ async function runOnce(paths, state) {
       log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
       report.skipped++;
       continue;
+    }
+
+    // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组留给用户自己改）。
+    if (servedModels?.size && g.cliId.startsWith("auto/")) {
+      workingState.staleWatch ??= {};
+      const now = Date.now();
+      const found = staleMembers(g, servedModels, now, listMaxAgeMs);
+      const { prune, watch } = stalePruneDecision(workingState.staleWatch[g.cliId], found, now);
+      if (watch.members.length) workingState.staleWatch[g.cliId] = watch;
+      else delete workingState.staleWatch[g.cliId];
+      if (prune.length) {
+        let dropped = [];
+        if (cfg.dryRun) {
+          log(`[dry-run] ${g.cliId}: 将摘除已下线成员 ${prune.join(",")}`);
+          dropped = prune;
+        } else {
+          // 逐个摘：某个成员若是靠 pattern 在组里，magpie group set models-= 会拒掉它，
+          // 不能因此把整组的其他成员一起连坐。
+          for (const member of prune) {
+            try {
+              await dropGroupMembers(g.cliId, [member]);
+              dropped.push(member);
+            } catch (e) {
+              log(`${g.cliId}: 摘除 ${member} 失败 ${e?.message ?? e}`);
+            }
+          }
+          if (dropped.length) {
+            const appliedWeights = workingState.applied?.[g.cliId]?.weights;
+            if (appliedWeights) for (const m of dropped) delete appliedWeights[m];
+            report.pruned++;
+            log(`${g.cliId}: 摘除已下线成员 ${dropped.join(",")}（provider 当前模型清单已无此模型）`);
+          }
+        }
+        if (dropped.length) {
+          const remaining = g.members.filter((m) => !dropped.includes(m));
+          if (remaining.length < 1) {
+            log(`${g.cliId}: 成员全部已下线（${dropped.join(",")}），保留组不动`);
+          } else {
+            g.members = remaining;
+            g.unavailable = new Set([...(g.unavailable ?? [])].filter((m) => !dropped.includes(m)));
+            if (g.members.length < 2) { report.skipped++; continue; }
+          }
+        }
+      }
     }
 
     // 临期硬保障：把快到期的站置顶，走 order
@@ -958,7 +1144,7 @@ async function runOnce(paths, state) {
   workingState.lastRunAt = new Date().toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
-  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，跳过 ${report.skipped}`);
+  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，跳过 ${report.skipped}`);
   return report;
 }
 
@@ -1020,4 +1206,4 @@ export {
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision };

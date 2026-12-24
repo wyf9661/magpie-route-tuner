@@ -87,7 +87,7 @@ test('scoreGroup: stopUsd=0 关闭停调（见底也不压）', () => {
   });
   // 单成员组没有对比基线，但 stopUsd=0 时 depletedTemp 为空 → 不因临时额度被压
   const dep = rows.find((r) => r.pid === 'depleted');
-  assert.ok(dep.weight >= baseCfg.minWeight);
+  assert.ok(dep.weight > baseCfg.minWeight, `stopUsd=0 时不应被压到 minWeight，got ${dep.weight}`);
 });
 
 test('estimateCallCost: token 均量 × 倍率 / quotaPerUsd，非 200 不计', () => {
@@ -179,20 +179,69 @@ const calls = ${JSON.stringify(calls)};
 const providers = ${JSON.stringify(paths.providers)};
 const args = process.argv.slice(2);
 appendFileSync(calls, JSON.stringify(args) + '\\n');
-if (args[0] === 'provider' && args[1] === 'models') {
-  const doc = JSON.parse(readFileSync(providers, 'utf8'));
+const match = process.env.FAKE_FAIL_MATCH || '';
+const mode = process.env.FAKE_FAIL_MODE || '';
+const failNow = match && args.join(' ') === match;
+if (failNow && mode === 'before') process.exit(1);
+const readDoc = () => JSON.parse(readFileSync(providers, 'utf8'));
+const writeDoc = (doc) => writeFileSync(providers, JSON.stringify(doc));
+const edit = () => new Date(Date.now()).toISOString() + Math.random().toString(36).slice(2, 6);
+const fail = (msg) => { process.stderr.write(msg + '\\n'); process.exit(1); };
+if (args[0] === 'provider' && args[1] === 'on') {
+  const doc = readDoc();
+  const p = (doc.providers ?? []).find((x) => x.id === args[2]);
+  if (p) { delete p.off; delete p.offUntil; p.edited = edit(); writeDoc(doc); }
+} else if (args[0] === 'provider' && args[1] === 'set') {
+  const doc = readDoc();
   const p = (doc.providers ?? []).find((x) => x.id === args[2]);
   if (p) {
-    const sel = args[3];
-    if (sel === 'none') { p.noModels = true; delete p.models; delete p.bestInFamily; delete p.freeOnly; }
-    else if (sel === 'all') { delete p.noModels; delete p.models; delete p.bestInFamily; delete p.freeOnly; }
-    else if (sel === 'best') { delete p.noModels; delete p.models; delete p.freeOnly; p.bestInFamily = true; }
-    else if (sel === 'free') { delete p.noModels; delete p.models; delete p.bestInFamily; p.freeOnly = true; }
-    else { delete p.noModels; delete p.bestInFamily; delete p.freeOnly; p.models = args.slice(3); }
-    p.edited = new Date(Date.now()).toISOString() + Math.random().toString(36).slice(2, 6);
-    writeFileSync(providers, JSON.stringify(doc));
+    for (const kv of args.slice(3)) {
+      const i = kv.indexOf('=');
+      if (i < 0) continue;
+      const k = kv.slice(0, i), v = kv.slice(i + 1);
+      if (k === 'models') {
+        const ids = v.split(',').map((s) => s.trim()).filter(Boolean);
+        if (ids.length) { p.models = ids; delete p.noModels; delete p.bestInFamily; delete p.freeOnly; }
+      }
+    }
+    p.edited = edit(); writeDoc(doc);
+  }
+} else if (args[0] === 'provider' && args[1] === 'models') {
+  const doc = readDoc();
+  const p = (doc.providers ?? []).find((x) => x.id === args[2]);
+  if (p) {
+    const rest = args.slice(3);
+    if (rest.length === 1 && rest[0] === 'none') {
+      p.noModels = true; delete p.models; delete p.bestInFamily; delete p.freeOnly;
+    } else if (rest.length === 1 && (rest[0] === 'all' || rest[0] === '-')) {
+      delete p.noModels; delete p.models; delete p.bestInFamily; delete p.freeOnly;
+    } else if (rest.length === 1 && rest[0] === 'best') {
+      delete p.noModels; delete p.models; delete p.freeOnly; p.bestInFamily = true;
+    } else if (rest.length === 1 && rest[0] === 'free') {
+      delete p.noModels; delete p.models; delete p.bestInFamily; p.freeOnly = true;
+    } else {
+      const edits = rest.filter((a) => a.length > 1 && (a[0] === '+' || a[0] === '-'));
+      if (edits.length > 0 && edits.length !== rest.length) fail('give either the whole list or only changes');
+      if (edits.length) {
+        const picks = Array.isArray(p.models) ? [...p.models] : [];
+        for (const a of rest) {
+          if (a[0] === '+') { if (!picks.includes(a.slice(1))) picks.push(a.slice(1)); }
+          else { const i = picks.indexOf(a.slice(1)); if (i < 0) fail('not exposed'); picks.splice(i, 1); }
+        }
+        p.models = picks;
+      } else {
+        p.models = rest.slice();
+      }
+      delete p.noModels; delete p.bestInFamily; delete p.freeOnly;
+    }
+    // normalize: a provider-level match pattern keeps picking() true and clears NoModels
+    if (Array.isArray(p.match) && p.match.length) p.noModels = false;
+    if (Array.isArray(p.models) && p.models.length === 0) delete p.models;
+    p.edited = edit();
+    writeDoc(doc);
   }
 }
+if (failNow && mode === 'after') process.exit(1);
 `;
   await writeFile(fake, src, { mode: 0o700 });
   return calls;
@@ -365,4 +414,194 @@ test('resolveExpiringProviders: quotas 里的旧 provider 名按 index 对到现
     { providerId: 'unknown', usd: 1 },
   ], index);
   assert.deepEqual(out.map((e) => e.providerId), ['chatflowsai', 'chatflowsai', 'unknown']);
+});
+
+test('reconcileTempQuotaPause: CLI 在 Save 之后失败仍保留记录；未生效则回滚记录', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const quota = (display) => ({ 'igrok/x': { at: new Date().toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display, resetsAt: null }] } } });
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.quotas, JSON.stringify(quota('$0.00')));
+  const expiring = [{ providerId: 'igrok', usd: 0, available: 0, expiresAt: Date.now() + 3600_000, tempQuota: true, stopUsd: 0.066 }];
+  const prevBin = process.env.MAGPIE_BIN, prevMatch = process.env.FAKE_FAIL_MATCH, prevMode = process.env.FAKE_FAIL_MODE;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    // 情况 1：Save 已落盘但 CLI 以非零退出（如 joinPicks 失败）→ 必须保留暂停记录
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: false, models: ['a'], edited: 't0' }] }));
+    process.env.FAKE_FAIL_MATCH = 'provider models igrok none';
+    process.env.FAKE_FAIL_MODE = 'after';
+    const st = {};
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, () => {});
+    assert.deepEqual(r.paused, ['igrok']);
+    assert.ok(st.tempQuotaPaused.igrok, 'Save 后失败也要保留记录，否则永远没人还原');
+    assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, true);
+    assert.ok(JSON.parse(await readFile(paths.state, 'utf8')).tempQuotaPaused.igrok);
+    // 情况 2：命令在落盘前失败（noModels 没置上）→ 回滚记录
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: false, models: ['a'], edited: 't0' }] }));
+    process.env.FAKE_FAIL_MODE = 'before';
+    const st2 = {};
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st2, expiring, () => {});
+    assert.deepEqual(r2.paused, []);
+    assert.equal(st2.tempQuotaPaused.igrok, undefined);
+    assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, undefined);
+    assert.equal((await readCalls(calls)).filter((a) => a[1] === 'models').length, 2);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+    if (prevMatch === undefined) delete process.env.FAKE_FAIL_MATCH; else process.env.FAKE_FAIL_MATCH = prevMatch;
+    if (prevMode === undefined) delete process.env.FAKE_FAIL_MODE; else process.env.FAKE_FAIL_MODE = prevMode;
+  }
+});
+
+test('reconcileTempQuotaPause: 带 provider 级 match 图案的站不接管（Select none 对它不生效）', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.quotas, JSON.stringify({}));
+  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'mp', off: false, match: ['gpt-*'], edited: 't0' }] }));
+  const expiring = [{ providerId: 'mp', usd: 0, available: 0, expiresAt: Date.now() + 3600_000, tempQuota: true, stopUsd: 0.066 }];
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    const st = {};
+    const logs = [];
+    const log = (...a) => logs.push(a.join(' '));
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, log);
+    assert.deepEqual(r.paused, []);
+    assert.equal(st.tempQuotaPaused.mp, undefined);
+    assert.ok(st.tempQuotaSkipped.mp, '应记下跳过原因');
+    assert.equal((await readCalls(calls)).length, 0, '不应发 provider models none');
+    const n = logs.length;
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, log);
+    assert.equal(logs.length, n, '同一原因只提示一次');
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: providers.json 读不到时不清暂停记录、不发命令', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.providers, '{broken json');
+  await writeFile(paths.quotas, JSON.stringify({ 'igrok/x': { at: new Date().toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display: '$9', resetsAt: null }] } } }));
+  const st = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: null }, edited: 't1' } } };
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r.resumed, []);
+    assert.ok(st.tempQuotaPaused.igrok, '读不到 providers.json 不能当成 provider 已删');
+    assert.equal((await readCalls(calls)).length, 0);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 还原含 +/- 或关键字（none/best/free/all）的模型名走 provider set models=', async () => {
+  const { reconcileTempQuotaPause, restoreModelSelectionArgs } = await import('./tuner-core.mjs');
+  assert.deepEqual(restoreModelSelectionArgs('p', { models: ['all', '+x'] }).args, ['provider', 'set', 'p', 'models=all,+x']);
+  assert.deepEqual(restoreModelSelectionArgs('p', { models: ['-m'] }).args, ['provider', 'set', 'p', 'models=-m']);
+  assert.deepEqual(restoreModelSelectionArgs('p', { models: ['a', 'b'] }).args, ['provider', 'models', 'p', 'a', 'b']);
+  assert.deepEqual(restoreModelSelectionArgs('p', { bestInFamily: true }).args, ['provider', 'models', 'p', 'best']);
+  assert.ok(restoreModelSelectionArgs('p', { models: ['a,b', '-x'] }).error);
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', noModels: true, edited: 't1' }] }));
+  await writeFile(paths.quotas, JSON.stringify({ 'igrok/x': { at: new Date().toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display: '$9', resetsAt: null }] } } }));
+  const st = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: ['all', '+x'] }, edited: 't1' } } };
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r.resumed, ['igrok']);
+    assert.deepEqual((await readCalls(calls)).at(-1), ['provider', 'set', 'igrok', 'models=all,+x']);
+    const p = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];
+    assert.deepEqual(p.models, ['all', '+x']);
+    assert.equal(p.noModels, undefined);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('loadExpiring/恢复统一取同 provider 最新一条临时额度读数；同轮不 pause→resume', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  const now = Date.now();
+  const quotas = {
+    'igrok/old': { at: new Date(now - 10 * 60_000).toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display: '$0.00', resetsAt: null }] } },
+    'igrok/new': { at: new Date(now).toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display: '$9.00', resetsAt: null }] } },
+  };
+  await writeFile(paths.quotas, JSON.stringify(quotas));
+  await writeFile(join(dir, 'newapi-checkin', 'state.json'), JSON.stringify({ accounts: {} }));
+  const out = await loadExpiring(paths, withDefaults(null));
+  assert.equal(out.find((e) => e.providerId === 'igrok')?.available, 9, 'loadExpiring 应取 at 最新的条目');
+  // 即使 expiring 传低读数触发暂停，恢复侧读同一份 quotas（最新 $9）也不能同轮还原
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: false, models: ['a'], edited: 't0' }] }));
+  const expiring = [{ providerId: 'igrok', usd: 0, available: 0, expiresAt: now + 3600_000, tempQuota: true, stopUsd: 0.066 }];
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    const st = {};
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, () => {});
+    assert.deepEqual(r.paused, ['igrok']);
+    assert.deepEqual(r.resumed, [], '本轮刚暂停的不能在恢复循环同轮又被还原');
+    assert.ok(st.tempQuotaPaused.igrok);
+    assert.equal((await readCalls(calls)).length, 1);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 迁移旧 tempQuotaOff——edited 一致才 provider on；缺 edited/不一致放弃接管', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.quotas, JSON.stringify({}));
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'ok', off: true, edited: 'e1' },
+    { id: 'noedit', off: true, edited: 'e2' },
+    { id: 'mismatch', off: true, edited: 'e3' },
+  ] }));
+  const st = { tempQuotaOff: { ok: { edited: 'e1' }, noedit: { edited: null }, mismatch: { edited: 'old' } } };
+  const logs = [];
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], (...a) => logs.push(a.join(' ')));
+    assert.equal(st.tempQuotaOff, undefined, '旧记录应被清掉');
+    const cs = await readCalls(calls);
+    assert.deepEqual(cs.filter((a) => a[1] === 'on'), [['provider', 'on', 'ok']], '只有 edited 一致的才放回启用');
+    const prov = Object.fromEntries(JSON.parse(await readFile(paths.providers, 'utf8')).providers.map((p) => [p.id, p]));
+    assert.equal(prov.ok.off, undefined);
+    assert.equal(prov.noedit.off, true, '缺 edited 的记录不能覆盖人工 off');
+    assert.equal(prov.mismatch.off, true);
+    assert.ok(logs.some((l) => l.includes('noedit') && l.includes('放弃接管')));
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
 });

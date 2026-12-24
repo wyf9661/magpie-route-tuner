@@ -36,10 +36,16 @@ test('groupNeedsChange: 空 models → 不动', () => {
   assert.equal(groupNeedsChange({ members: [] }, { models: [] }), false);
 });
 
-test('withDefaults: manage 默认 { groups:{}, aliases:{} }，可被 config 覆盖', () => {
+test('withDefaults: manage 默认 { groups:{}, aliases:{}, patterns:{} }，可被 config 覆盖', () => {
   const d = withDefaults(null);
-  assert.deepEqual(d.manage, { groups: {}, aliases: {} });
+  assert.deepEqual(d.manage, { groups: {}, aliases: {}, patterns: {} });
   const c = withDefaults({ manage: { groups: { g1: { models: ['a/m1'] } } } });
   assert.deepEqual(c.manage.groups, { g1: { models: ['a/m1'] } });
   assert.deepEqual(c.manage.aliases, {});
+  assert.deepEqual(c.manage.patterns, {});
+});
+test('groupNeedsChange: 只比命名成员，pattern 匹配到的不算成员表差异',()=>{
+ const cur={members:['a/m1','a/m2'],matched:['a/m2'],namedMembers:['a/m1'],routing:'weight'};
+ assert.equal(groupNeedsChange(cur,{models:['a/m1'],routing:'weight'}),false);
+ assert.equal(groupNeedsChange(cur,{models:['a/m1','a/m3'],routing:'weight'}),true);
 });

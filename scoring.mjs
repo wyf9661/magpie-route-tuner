@@ -205,7 +205,8 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
   const warmupMaxRatio = Math.max(1, Number(cfg.warmupMaxRatio ?? 2));
   // 临时额度快用完（available < 该条目阈值 stopUsd 且未过期）→ 成员压到 minWeight。
   // 阈值优先用条目自带的 stopUsd（runOnce 按单次调用成本算的），回落到全局 stopUsd。
-  const stopUsd = Number(cfg.expiring?.stopUsd ?? 0);
+  // stopOff: false 表示整个停调功能关闭（不 off provider，也不再压权重）；stopUsd: 0 同。
+  const stopUsd = cfg.expiring?.stopOff === false ? 0 : Number(cfg.expiring?.stopUsd ?? 0);
   const depletedTemp = stopUsd > 0
     ? new Set((expiring ?? []).filter((e) => Number.isFinite(e.available) && e.available < (e.stopUsd ?? stopUsd) && e.expiresAt > now).map((e) => e.providerId))
     : null;

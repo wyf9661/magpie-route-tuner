@@ -309,3 +309,83 @@ test('watchDecision confirms only members seen in two consecutive rounds within 
  const late=__test.watchDecision(first.watch,[{member:'p/m'}],t0+40*60_000);
  assert.deepEqual(late.ready,[]);
 });
+
+test('parseGroupLive / parseGroupsCli handle space-containing model ids and group patterns',()=>{
+ const live=__test.parseGroupLive(`  deepseek-v4.1-flash  auto/deepseek-v4.1-flash
+  routing   weight
+  stays     turn
+  models    1 relay/GPT-6 Sol  Relay · GPT-6 Sol · weight 8
+            2 caic-metapi/deepseek-v4.1-flash  CAIC-Metapi · DeepSeek V4.1 Flash · weight 13
+  patterns  re:[^/]+/deepseek-v4[.]1-flash(-1214)?  7 models
+            */grok-4.6  matches nothing now
+`);
+ assert.deepEqual(live.members,['relay/GPT-6 Sol','caic-metapi/deepseek-v4.1-flash']);
+ assert.equal(live.weights['relay/GPT-6 Sol'],8);
+ assert.deepEqual(live.patterns,['re:[^/]+/deepseek-v4[.]1-flash(-1214)?','*/grok-4.6']);
+ const cli=__test.parseGroupsCli(`  deepseek-v4.1-flash  auto/deepseek-v4.1-flash  weight  relay/GPT-6 Sol · 996mir2/deepseek-v4.1-flash-1214 (not served: X is off) · re:[^/]+/deepseek-v4[.]1-flash(-1214)? (7)`);
+ assert.equal(cli.length,1);
+ assert.deepEqual(cli[0].members,['relay/GPT-6 Sol','996mir2/deepseek-v4.1-flash-1214']);
+ assert.deepEqual(cli[0].patterns,['re:[^/]+/deepseek-v4[.]1-flash(-1214)?']);
+ assert.ok(cli[0].unavailable.has('996mir2/deepseek-v4.1-flash-1214'));
+});
+
+test('patternMatches mirrors magpie glob and re: membership rules',()=>{
+ assert.equal(__test.patternMatches('re:.*/(deepseek-flash|deepseek-v4[.]1-flash(-1017|-1214)?)$','996mir2/deepseek-v4.1-flash-1214'),true);
+ assert.equal(__test.patternMatches('re:.*/(deepseek-flash|deepseek-v4[.]1-flash(-1017|-1214)?)$','sub2api-kunyou/deepseek-ai/DeepSeek-V4.1-Flash-1017'),true);
+ assert.equal(__test.patternMatches('re:.*/(deepseek-flash|deepseek-v4[.]1-flash(-1017|-1214)?)$','sub2api-nbapi-moyuhut-top/deepseek-flash'),true);
+ assert.equal(__test.patternMatches('re:.*/(deepseek-flash|deepseek-v4[.]1-flash(-1017|-1214)?)$','sub2api-kunyou/deepseek-v4.1-flash-1214-free'),false);
+ assert.equal(__test.patternMatches('*/grok-4.6','igrok/grok-4.6'),true);
+ assert.equal(__test.patternMatches('*/grok-4.6','igrok/grok-4.7'),false);
+});
+
+test('missingServedMembers ignores nested group/ members',()=>{
+ const now=Date.now();
+ const mk=(on)=>({models:new Set(on),modelsLower:new Set(on.map(s=>s.toLowerCase())),on:new Set(on),ready:true,off:false,fetched:now,extra:new Set(),extraLower:new Set()});
+ const served=new Map([['a',mk(['gpt-6-sol'])],['b',mk(['gpt-6-sol'])]]);
+ const out=__test.missingServedMembers({members:['a/gpt-6-sol','group/auto-gpt-6-sol']},served,now,24*3600_000);
+ assert.deepEqual(out.map(s=>s.member),['b/gpt-6-sol']);
+});
+
+test('watchDecision backs off when models+= failed',()=>{
+ const t0=500000;
+ const failed=__test.watchDecision(undefined,[{member:'p/m'}],t0,30*60_000,30*60_000);
+ assert.deepEqual(failed.ready,[]);
+ const w={...failed.watch,failedAt:t0};
+ assert.equal(__test.watchDecision(w,[{member:'p/m'}],t0+10*60_000,30*60_000,30*60_000).cooling,true);
+ const after=__test.watchDecision(w,[{member:'p/m'}],t0+31*60_000,30*60_000,30*60_000);
+ assert.equal(after.cooling,undefined);
+ assert.deepEqual(after.ready,[]); // 冷却后需重新两轮确认
+});
+
+test('sameModelId does not fold U+FEFF / U+000B / U+2028 / U+2029',()=>{
+ assert.equal(__test.sameModelId('gpt-6\ufeffsol'),'gpt-6\ufeffsol');
+ assert.equal(__test.sameModelId('gpt-6\u000bsol'),'gpt-6\u000bsol');
+ assert.equal(__test.sameModelId('gpt-6\u2028sol'),'gpt-6\u2028sol');
+});
+
+test('parseGroupLive: 单数 "1 model"、by pattern 标记与命名成员区分',()=>{
+ const live=__test.parseGroupLive(`  deepseek-v4.1-flash  auto/deepseek-v4.1-flash
+  routing   weight
+  stays     turn
+  models    1 caic-metapi/deepseek-v4.1-flash  CAIC · weight 13
+            2 996mir2/deepseek-v4.1-flash-1214  996mir2 · weight 1 · by pattern
+  patterns  re:.*/deepseek-v4[.]1-flash(-1214)?  1 model
+            igrok/*  matches nothing now
+`);
+ assert.deepEqual(live.members,['caic-metapi/deepseek-v4.1-flash','996mir2/deepseek-v4.1-flash-1214']);
+ assert.deepEqual(live.matched,['996mir2/deepseek-v4.1-flash-1214']);
+ assert.deepEqual(live.namedMembers,['caic-metapi/deepseek-v4.1-flash']);
+ assert.equal(live.weights['996mir2/deepseek-v4.1-flash-1214'],1);
+ assert.deepEqual(live.patterns,['re:.*/deepseek-v4[.]1-flash(-1214)?','igrok/*']);
+});
+
+test('parseGroupsCli: 含 * 的 glob（不以 * 开头）与 free: 识别为 pattern',()=>{
+ const [g]=__test.parseGroupsCli('  x  auto/deepseek-v4.1-flash  weight  caic-metapi/deepseek-v4.1-flash · igrok/* (3) · free:openrouter/*:free (2) · */grok-4.6 (matches nothing now)');
+ assert.deepEqual(g.members,['caic-metapi/deepseek-v4.1-flash']);
+ assert.deepEqual(g.patterns,['igrok/*','free:openrouter/*:free','*/grok-4.6']);
+	assert.equal(__test.patternMatches('igrok/*','igrok/deepseek-v4.1-flash'),true);
+	assert.equal(__test.patternMatches('re:(?-i)OpenRouter/.*:FREE','openrouter/x:free'),false);
+	assert.equal(__test.patternMatches('re:(?-i)OpenRouter/.*:FREE','OpenRouter/x:FREE'),true);
+	assert.equal(__test.patternMatches('re:(?!.*flash).*glm.*','igrok/glm-5.3-flash'),false);
+	assert.equal(__test.patternMatches('re:(unclosed','igrok/glm'),true); // 读不懂的保守 true
+});

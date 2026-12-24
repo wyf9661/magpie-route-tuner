@@ -37,7 +37,9 @@ import { scoreGroup, actualShares, attachRouteSignals } from "./scoring.mjs";
 const PROVIDER = "route-tuner";
 const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
 const GROUP_ROUTINGS = new Set(["smart", "order", "rotate", "usage", "pace", "weight", "free", "fast", "drain", "pace-drain", "cheap", "expiring", "free-cheap", "fit", "manual"]);
-const MEMBER_RE = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_.:@/-]+$/;
+const MEMBER_RE = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_.:@ /-]+$/;
+// magpie provider.IsPattern: a "free:" or "re:" prefix, or a "*" anywhere.
+const isPatternText = (s) => /^(?:re:|free:)/i.test(String(s)) || String(s).includes("*");
 const RATE_CACHE_MS = 60 * 60 * 1000;
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -73,11 +75,11 @@ const DEFAULTS = {
   health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
-  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, manual: [] },
+  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopOff: true, stopOffFor: "1h", stopOffGraceMinutes: 15, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
-  manage: { groups: {}, aliases: {} },
+  manage: { groups: {}, aliases: {}, patterns: {} },
   skipProviders: [],
   onlyGroups: [],
   dryRun: false,
@@ -108,6 +110,7 @@ function pathsOf(directory) {
     pluginProviders: join(directory, "plugin-providers.json"),
     stateCache: providersStatePath(),
     checkin: join(directory, "newapi-checkin", "state.json"),
+    accounts: join(directory, "newapi-checkin", "accounts.json"),
     routing: join(directory, "routing"),
   };
 }
@@ -152,7 +155,7 @@ function withDefaults(cfg) {
 // ---------------------------------------------------------------------------
 function runMagpie(args, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
-    execFile(MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(process.env.MAGPIE_BIN || MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || err.message || "").trim().split("\n")[0].slice(0, 200);
         reject(new Error(`magpie ${args.slice(0, 2).join(" ")} 失败: ${detail}`));
@@ -204,12 +207,25 @@ function parseGroupsCli(text) {
     const st = rest.match(/^·\s*stays\s+(\S+)\s*/i);
     if (st) { stays = st[1]; rest = rest.slice(st[0].length).trim(); }
     rest = rest.replace(/^no member ready\s*/i, "");
-    const parsed = splitTopLevel(rest).map(splitMember).filter((s) => MEMBER_RE.test(s.id));
+    const chunks = splitTopLevel(rest);
+    const patterns = [];
+    const parsed = chunks.map((chunk) => {
+      const s = splitMember(chunk);
+      // magpie groups appends each group pattern as "<pattern> (N)" or
+      // "<pattern> (matches nothing…)". Keep them apart from members.
+      const pat = chunk.trim().match(/^(.+?)\s+\((\d+|matches nothing.*)\)\s*$/i);
+      if (pat && isPatternText(pat[1])) {
+        patterns.push(pat[1]);
+        return null;
+      }
+      return s;
+    }).filter((s) => s && MEMBER_RE.test(s.id));
     groups.push({
       name,
       cliId,
       routing,
       stays,
+      patterns,
       members: parsed.map((s) => s.id),
       unavailable: new Set(parsed.filter((s) => !s.available).map((s) => s.id)),
     });
@@ -222,19 +238,35 @@ function parseGroupLive(text) {
   let stays = null;
   const weights = {};
   const members = [];
+  const matched = [];
+  const patterns = [];
+  let inPatterns = false;
   for (const line of String(text ?? "").split("\n")) {
     const route = line.match(/^\s*routing\s+(\S+)/i);
     if (route) routing = route[1];
     const affinity = line.match(/^\s*stays\s+(\S+)/i);
     if (affinity) stays = affinity[1];
-    const member = line.match(/^\s*(?:models\s+)?\d+\s+(\S+\/\S+)(.*)$/i);
+    // magpie group <id> prints "  patterns  <pattern>  1 model" / "  N models" and
+    // continuation lines of the same shape; pattern lines are read to reconcile rules.
+    const pat = line.match(/^\s*(?:patterns\s+)?(\S+)\s+(?:\d+ models?|matches nothing)/i);
+    if (pat && (/^\s*patterns\s+/i.test(line) || inPatterns)) {
+      patterns.push(pat[1]);
+      inPatterns = true;
+      continue;
+    }
+    if (!/^\s{10,}\S/.test(line)) inPatterns = false;
+    // member id can hold spaces (e.g. "relay/GPT-6 Sol"); magpie separates it
+    // from the label with two spaces, and from the weight with " · weight N".
+    const member = line.match(/^\s*(?:models\s+)?\d+\s+(\S+\/[^]*?)(?:\s{2,}|\s*$)/i);
     if (member) {
-      members.push(member[1]);
-      const weight = member[2].match(/\bweight\s+(\d+)\s*$/i);
-      if (weight) weights[member[1]] = Number(weight[1]);
+      const id = member[1].trim();
+      members.push(id);
+      if (/ · by pattern\s*$/i.test(line)) matched.push(id);
+      const weight = line.match(/\bweight\s+(\d+)\b/i);
+      if (weight) weights[id] = Number(weight[1]);
     }
   }
-  return { routing, stays, weights, members };
+  return { routing, stays, weights, members, matched, namedMembers: members.filter((m) => !matched.includes(m)), patterns };
 }
 
 const sameWeights = (a, b, tol = 0, floor = 0) => {
@@ -375,7 +407,10 @@ function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
 
 // 连续两轮（中间不能隔太久：watch 带时间戳，隔了 maxGapMs 就作废）都看到同一批成员
 // 才动手：插件重载/列表刷新到一半的单轮变化只记着不动。
-function watchDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000) {
+function watchDecision(watch, found, now = Date.now(), maxGapMs = 30 * 60_000, cooldownMs = 0) {
+  if (cooldownMs > 0 && watch?.failedAt && now - Number(watch.failedAt) < cooldownMs) {
+    return { ready: [], watch, cooling: true };
+  }
   const prevMembers = Array.isArray(watch?.members) ? watch.members : [];
   const prevAt = Number(watch?.at);
   const fresh = prevMembers.length > 0 && Number.isFinite(prevAt) && now - prevAt <= maxGapMs;
@@ -405,7 +440,8 @@ function sameModelId(id) {
   let k = String(id ?? "").toLowerCase().trim();
   const slash = k.lastIndexOf("/");
   if (slash >= 0) k = k.slice(slash + 1);
-  k = k.replace(/[\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000_-]+/g, "-").replace(/^-+|-+$/g, "");
+  // Go's [\s\p{Zs}_-] has no U+FEFF, U+000B, U+2028 or U+2029; keep this index in sync.
+  k = k.replace(/[ \t\n\f\r\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000_-]+/g, "-").replace(/^-+|-+$/g, "");
   const b = [...k];
   for (let i = 1; i + 1 < b.length; i++) {
     if ((b[i] === "." || b[i] === "p") && b[i - 1] >= "0" && b[i - 1] <= "9" && b[i + 1] >= "0" && b[i + 1] <= "9") b[i] = "-";
@@ -423,6 +459,7 @@ function missingServedMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) 
   const keys = new Set();
   const havePids = new Set();
   for (const member of group?.members ?? []) {
+    if (member.startsWith("group/")) continue; // a nested routing group is not a provider/model
     const parsed = memberModelOf(member);
     if (!parsed) continue;
     havePids.add(parsed.pid);
@@ -748,22 +785,23 @@ async function loadExpiring(paths, cfg) {
     const parsed = parseTempQuotaDisplay(win.display);
     if (!parsed) continue;
     const at = Date.parse(win.resetsAt ?? "");
+    if (Number.isFinite(at) && at <= Date.now()) continue; // 已过期的窗口读数不算数
     const live = Number.isFinite(at) && at > Date.now();
-    if (parsed.expiring > 0 && live) {
+    if (live && parsed.expiring > 0) {
       // 活跃额度 → 优先级（boost/hardPriority）+ 耗尽检测
-      out.push({ providerId: provider, usd: parsed.expiring, available: parsed.available, expiresAt: at });
-      seenPid.add(provider);
-    } else if (parsed.available < (cfg.expiring?.stopUsd ?? 0.3)) {
-      // 耗尽态（$0 / 无到期时间）：不进优先级，只喂 depletedTemp 停调——哨兵
-      // expiresAt 让它过 >now 检查，临时额度见底就不再去扣永久额度
-      out.push({ providerId: provider, usd: 0, available: parsed.available, expiresAt: live ? at : Date.now() + 1 });
-      seenPid.add(provider);
+      out.push({ providerId: provider, usd: parsed.expiring, available: parsed.available, expiresAt: at, tempQuota: true });
+    } else {
+      // 无到期时间的窗口（$0 或已耗尽）：不进优先级，交给 runOnce 按单次调用成本判
+      // 是否 depleted；哨兵 expiresAt 要撑过同轮 scoreGroup 的 now 检查（1ms 会已过期
+      // 导致停调失效）。
+      out.push({ providerId: provider, usd: 0, available: parsed.available, expiresAt: Date.now() + 24 * 3600_000, tempQuota: true });
     }
+    seenPid.add(provider);
   }
   // (3) 手工
   for (const e of cfg.expiring?.manual ?? []) {
     const at = Date.parse(e.expiresAt);
-    if (Number.isFinite(at) && at > Date.now()) out.push({ providerId: e.providerId, usd: Number(e.usd ?? 0), available: Number(e.usd ?? 0), expiresAt: at });
+    if (Number.isFinite(at) && at > Date.now()) out.push({ providerId: e.providerId, usd: Number(e.usd ?? 0), available: Number(e.usd ?? 0), expiresAt: at, manual: true });
   }
   return out;
 }
@@ -931,33 +969,59 @@ async function dropGroupMembers(cliId, members) {
 }
 
 // 组要不要动：成员（顺序+内容）、routing、stays 任一不同才动，避免每 5 分钟空写。
+// 只比「命名成员」：pattern 匹配到的成员由 magpie 实时算出，不是组成员表里写死的。
 function groupNeedsChange(cur, spec) {
   const models = (spec?.models ?? []).filter(Boolean);
   if (!models.length) return false;
-  const curMembers = cur?.members ?? [];
+  const curMembers = cur?.namedMembers ?? cur?.members ?? [];
   const sameMembers = curMembers.length === models.length && curMembers.every((m, i) => m === models[i]);
   const sameRouting = !spec.routing || cur?.routing === spec.routing;
   const sameStays = !spec.stays || cur?.stays === spec.stays;
   return !(sameMembers && sameRouting && sameStays);
 }
 
-// 配置驱动 reconcile：把 config.manage 里声明的组/别名对齐到 magpie。
+// magpie 的组 pattern（#766）是按「provider/model」表达式自动维护成员的模型级规则：
+// 新站点/新暴露模型自动加入，上游摘除自动离开。配置在 manage.patterns，用
+// models+= / models-= 单独增删 pattern，避免 models= 把命名成员或其它规则冲掉。
+function patternMatches(pattern, id) {
+  let p = String(pattern ?? "").trim().replace(/^magpie\//, "");
+  if (p.startsWith("free:")) p = p.slice(5).trim();
+  if (!p) return false;
+  if (p.startsWith("re:")) {
+    let src = p.slice(3);
+    let icase = true;
+    const flag = src.match(/^\(\?(-?i)\)/);
+    if (flag) { icase = flag[1] !== "-i"; src = src.slice(flag[0].length); }
+    for (const flags of (icase ? ["iu", "i", "u", ""] : ["u", ""])) {
+      try { return new RegExp(`^(?:${src})$`, flags).test(id); } catch { /* try next */ }
+    }
+    // 读不懂的正则（lookahead 之类）保守当作「可能覆盖」：宁可少摘一个成员，不误摘
+    return true;
+  }
+  const esc = p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${esc}$`, "i").test(id);
+}
+
+// 配置驱动 reconcile：把 config.manage 里声明的组/别名/规则对齐到 magpie。
 // 读现状 → diff → 变了才 group add/set / model name，没变不动。跑在 tick 里（Bun 侧有 CLI）。
 async function reconcileManaged(paths, cfg, log) {
   const manage = cfg?.manage ?? {};
-  const report = { groups: 0, aliases: 0 };
+  const report = { groups: 0, aliases: 0, patterns: 0 };
   for (const [id, spec] of Object.entries(manage.groups ?? {})) {
     const models = (spec?.models ?? []).filter(Boolean);
     if (!models.length) continue;
-    let cur = { members: [], routing: null, stays: null };
+    let cur = { members: [], routing: null, stays: null, patterns: [] };
     try { cur = parseGroupLive(await runMagpie(["group", id], 30000)); } catch { /* 新组 */ }
     if (!groupNeedsChange(cur, spec)) continue;
     const args = ["group"];
-    const isNew = !cur.members?.length;
+    const isNew = !cur.members?.length && !cur.patterns?.length;
     if (isNew) args.push("add", spec.note || id, `models=${models.join(",")}`);
     else args.push("set", id, `models=${models.join(",")}`);
     if (spec.routing) args.push(`routing=${spec.routing}`);
     if (spec.stays) args.push(`stays=${spec.stays}`);
+    // `models=` 会清掉组的 pattern 规则：把组上原有的 pattern 在同一命令里加回去
+    // （manage.patterns 自己的规则由后面的循环按 config 增删）。
+    for (const p of cur.patterns ?? []) args.push(`models+=${p}`);
     try { await runMagpie(args, 30000); report.groups++; log(`manage: 组 ${id} 已${isNew ? "创建" : "更新"}（${models.length} 个成员）`); }
     catch (e) { log(`manage: 组 ${id} 失败: ${e?.message ?? e}`); }
   }
@@ -968,7 +1032,182 @@ async function reconcileManaged(paths, cfg, log) {
     try { await runMagpie(["model", "name", target, alias], 20000); report.aliases++; log(`manage: 别名 ${target} → ${alias}`); }
     catch (e) { log(`manage: 别名 ${target} 失败: ${e?.message ?? e}`); }
   }
+  // 模型级规则：只增删 pattern，不动命名成员。pattern 匹配到的成员由 magpie
+  // 每次读组时从当前服务目录实时算出，新站点自动继承，上游下线自动离开。
+  for (const [id, want] of Object.entries(manage.patterns ?? {})) {
+    const patterns = (Array.isArray(want) ? want : [want]).filter(Boolean);
+    let cur = { patterns: [] };
+    try { cur = parseGroupLive(await runMagpie(["group", id], 30000)); } catch { /* 组不存在 */ }
+    const have = new Set(cur.patterns ?? []);
+    for (const p of have) {
+      if (patterns.includes(p)) continue;
+      try { await runMagpie(["group", "set", id, `models-=${p}`], 30000); report.patterns++; log(`manage: 规则 ${id} 移除 ${p}`); }
+      catch (e) { log(`manage: 规则 ${id} 移除 ${p} 失败: ${e?.message ?? e}`); }
+    }
+    for (const p of patterns) {
+      if (have.has(p)) continue;
+      try { await runMagpie(["group", "set", id, `models+=${p}`], 30000); report.patterns++; log(`manage: 规则 ${id} 添加 ${p}`); }
+      catch (e) { log(`manage: 规则 ${id} 添加 ${p} 失败: ${e?.message ?? e}`); }
+    }
+  }
   return report;
+}
+
+// 临时额度不够一次调用：stopOff 通过 magpie provider off/on 真正停调/恢复，
+// 而不是只把权重压到 minWeight（权重 1 在加权轮转里仍会拿到请求）。
+// 只接管本插件自己关掉的 provider（state.tempQuotaOff），不覆盖人工 off，
+// 也不碰 newapi-checkin 自己在管的 tempQuota 站点。
+// 关掉期间网关不再轮询该站的 usage 卡（subscription_usage.go: hidden[p.ID]=p.Off），
+// 所以停调用 `--for <stopOffFor>`（默认 1h）：到点 magpie 自动唤醒，新读数进来后由本函数
+// 决定「额度已恢复保持开」还是「仍不足继续关」。
+async function reconcileTempQuotaOff(paths, cfg, state, expiring, log) {
+  const skip = new Set(cfg.skipProviders ?? []);
+  const accounts = await readJson(paths.accounts, null);
+  const checkinManaged = new Set((accounts?.accounts ?? [])
+    .filter((a) => a?.tempQuota === true && a?.nativeProvider !== true && a?.routeEnabled !== false)
+    .map((a) => a.providerId).filter(Boolean));
+  const providersDoc = await readJson(paths.providers, null);
+  const providerOf = new Map((providersDoc?.providers ?? []).filter((p) => p?.id).map((p) => [p.id, p]));
+  const offNow = new Set([...providerOf.values()].filter((p) => p?.off === true).map((p) => p.id));
+  const quotas = await readJson(paths.quotas, null);
+  const freshQuotaOf = (pid) => {
+    for (const entry of Object.values(quotas ?? {})) {
+      if (entry?.quota?.provider !== pid || !isFreshQuota(entry, Date.now())) continue;
+      const win = (entry.quota.windows ?? []).find((w) => /临时额度/.test(String(w?.name ?? "")));
+      if (!win) continue;
+      const at = Date.parse(win.resetsAt ?? "");
+      if (Number.isFinite(at) && at <= Date.now()) continue; // 过期窗口的旧读数不算恢复
+      const parsed = parseTempQuotaDisplay(win.display);
+      if (parsed) return parsed;
+    }
+    return null;
+  };
+  state.tempQuotaOff ??= {};
+  const result = { stopped: [], resumed: [] };
+  const stopUsd = Number(cfg.expiring?.stopUsd ?? 0.3);
+  const stopEnabled = cfg.expiring?.stopOff !== false && stopUsd > 0;
+  const rawFor = cfg.expiring?.stopOffFor === undefined ? "1h" : cfg.expiring?.stopOffFor;
+  const stopOffFor = rawFor ? String(rawFor).trim() : "";
+  const graceMs = Math.max(0, Number(cfg.expiring?.stopOffGraceMinutes ?? 15)) * 60_000;
+  const forMs = (spec) => {
+    const m = String(spec ?? "").match(/^(\d+)\s*([hdm])$/i);
+    if (!m) return 0;
+    return Number(m[1]) * (m[2].toLowerCase() === "h" ? 3600_000 : m[2].toLowerCase() === "d" ? 24 * 3600_000 : 60_000);
+  };
+  let changed = false;
+  const persist = async () => {
+    if (cfg.dryRun || !changed) return;
+    changed = false;
+    try { await writeJsonAtomic(paths.state, state); }
+    catch (err) { log?.(`临时额度停调状态写盘失败：${err?.message ?? err}`); }
+  };
+  if (stopEnabled) {
+    for (const e of expiring ?? []) {
+      const pid = e.providerId;
+      if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
+      const threshold = e.stopUsd ?? stopUsd;
+      if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
+      if (offNow.has(pid) || state.tempQuotaOff[pid]) continue; // 已关（人工/其它插件/本插件）不重复接管
+      if (cfg.dryRun) {
+        result.stopped.push(pid);
+        log(`[dry-run] 临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}` : ""}`);
+        continue;
+      }
+      const args = ["provider", "off", pid];
+      if (stopOffFor) args.push("--for", stopOffFor);
+      try {
+        await runMagpie(args, 30000);
+        state.tempQuotaOff[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, for: stopOffFor || null, edited: null };
+        const after = await readJson(paths.providers, null);
+        const cur = (after?.providers ?? []).find((p) => p?.id === pid);
+        if (cur?.edited) state.tempQuotaOff[pid].edited = cur.edited;
+        changed = true;
+        offNow.add(pid);
+        result.stopped.push(pid);
+        log(`临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}（到点自动唤醒复查）` : ""}，停止调度`);
+      } catch (err) {
+        log(`停调 ${pid} 失败：${err?.message ?? err}`);
+      }
+    }
+    await persist();
+  }
+  for (const pid of Object.keys(state.tempQuotaOff)) {
+    const recorded = state.tempQuotaOff[pid] ?? {};
+    if (skip.has(pid)) continue;
+    const cur = providerOf.get(pid);
+    const isOff = offNow.has(pid);
+    // 人工动过开关（providers.json edited 变了）：放弃接管，不自动 on/off。
+    if (recorded.edited && cur?.edited && cur.edited !== recorded.edited) {
+      delete state.tempQuotaOff[pid];
+      changed = true;
+      log(`${pid}: 停调后 provider 被人工改过（edited 变化），放弃接管`);
+      continue;
+    }
+    if (!stopEnabled) {
+      // 功能关闭：把本插件关掉的站放回去。
+      if (!isOff) { delete state.tempQuotaOff[pid]; changed = true; continue; }
+      if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] stopOff 已关闭：magpie provider on ${pid}`); continue; }
+      try {
+        await runMagpie(["provider", "on", pid], 30000);
+        delete state.tempQuotaOff[pid];
+        changed = true;
+        offNow.delete(pid);
+        result.resumed.push(pid);
+        log(`stopOff 已关闭：magpie provider on ${pid}`);
+      } catch (err) { log(`恢复 ${pid} 失败：${err?.message ?? err}`); }
+      continue;
+    }
+    const threshold = recorded.stopUsd ?? stopUsd;
+    if (isOff) {
+      const stillLow = (expiring ?? []).some((e) => e.providerId === pid && e.tempQuota && Number.isFinite(e.available) && e.available < (e.stopUsd ?? stopUsd));
+      if (stillLow) continue;
+      const parsed = freshQuotaOf(pid);
+      if (!parsed || parsed.available < threshold) continue;
+      if (cfg.dryRun) {
+        result.resumed.push(pid);
+        log(`[dry-run] 临时额度 $${parsed.available} 已恢复：magpie provider on ${pid}`);
+        continue;
+      }
+      try {
+        await runMagpie(["provider", "on", pid], 30000);
+        delete state.tempQuotaOff[pid];
+        changed = true;
+        offNow.delete(pid);
+        result.resumed.push(pid);
+        log(`临时额度 $${parsed.available} 已恢复：magpie provider on ${pid}`);
+      } catch (err) {
+        log(`恢复 ${pid} 失败：${err?.message ?? err}`);
+      }
+      continue;
+    }
+    // 已经不在 off 状态：可能是 --for 到点自动唤醒，或人工打开，或外部恢复。
+    const e = (expiring ?? []).find((x) => x.providerId === pid && x.tempQuota);
+    if (e && Number.isFinite(e.available) && e.available >= (e.stopUsd ?? stopUsd)) {
+      delete state.tempQuotaOff[pid];
+      changed = true;
+      log(`临时额度 $${e.available} 已恢复：${pid} 保持启用`);
+      continue;
+    }
+    if (!e) {
+      // 关闭期间网关不轮询该站 usage，唤醒后读数还没刷新：给一个刷新宽限，过后仍无读数则继续关。
+      const wokeAt = Date.parse(recorded.at ?? "") + forMs(recorded.for ?? stopOffFor) + graceMs;
+      if (Number.isFinite(wokeAt) && Date.now() < wokeAt) continue;
+    }
+    if (cfg.dryRun) { result.stopped.push(pid); log(`[dry-run] ${pid} 仍额度不足或读数未恢复：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}` : ""}`); continue; }
+    const args = ["provider", "off", pid];
+    if (stopOffFor) args.push("--for", stopOffFor);
+    try {
+      await runMagpie(args, 30000);
+      state.tempQuotaOff[pid] = { ...recorded, at: new Date().toISOString(), for: stopOffFor || null };
+      changed = true;
+      result.stopped.push(pid);
+      log(`${pid}: 临时额度仍不足（或读数未恢复），继续停调 provider off${stopOffFor ? ` --for ${stopOffFor}` : ""}`);
+    } catch (err) {
+      log(`停调 ${pid} 失败：${err?.message ?? err}`);
+    }
+  }
+  await persist();
+  return result;
 }
 
 async function runOnce(paths, state) {
@@ -1011,7 +1250,13 @@ async function runOnce(paths, state) {
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
   // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
   // 「一次调用」就停，不留到 0 去扣永久额度。
-  for (const e of expiring) e.stopUsd = Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1));
+  const stopUsdCfg = Number(cfg.expiring?.stopUsd ?? 0.3);
+  for (const e of expiring) {
+    e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1)) : 0;
+    // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。
+    if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
+  }
+  await reconcileTempQuotaOff(paths, cfg, workingState, expiring, log);
 
   workingState.applied ??= {};
   workingState.overrides ??= {};
@@ -1020,13 +1265,17 @@ async function runOnce(paths, state) {
 
   const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0 };
   const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
-  const servedModels = cfg.pruneStale === false ? null : await loadServedModels(paths);
-  if (cfg.pruneStale !== false && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员");
+  const retryMinutes = Number(cfg.addRetryCooldownMinutes);
+  const addRetryMs = (Number.isFinite(retryMinutes) && retryMinutes >= 0 ? retryMinutes : 30) * 60_000;
+  const needServed = cfg.pruneStale !== false || cfg.addMissing !== false;
+  const servedModels = needServed ? await loadServedModels(paths) : null;
+  if (needServed && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员、不补新暴露成员");
   for (const g of groups) {
-    if (g.members.length < 2) { report.skipped++; continue; }
+    if (!g.members.length) { report.skipped++; continue; }
     if (g.routing === "manual") { report.skipped++; continue; }
     if (only.size && !only.has(g.cliId)) { report.skipped++; continue; }
     if (g.members.every((m) => skip.has(m.split("/")[0]))) { report.skipped++; continue; }
+    const isPatternGroup = (g.patterns?.length ?? 0) > 0;
     workingState.shrinkWatch ??= {};
     const guard = shrinkGuard(workingState.applied?.[g.cliId]?.weights, g.members, workingState.shrinkWatch[g.cliId]);
     if (guard.watch) workingState.shrinkWatch[g.cliId] = guard.watch;
@@ -1037,11 +1286,13 @@ async function runOnce(paths, state) {
       continue;
     }
 
-    // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组留给用户自己改）。
+    // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
+    // 由 magpie 每次读组时按当前服务目录实时算出，只摘「显式命名且不被 pattern 覆盖」的）。
     if (servedModels?.size && g.cliId.startsWith("auto/")) {
       workingState.staleWatch ??= {};
       const now = Date.now();
-      const found = staleMembers(g, servedModels, now, listMaxAgeMs);
+      const found = staleMembers(g, servedModels, now, listMaxAgeMs)
+        .filter((s) => !isPatternGroup || !g.patterns.some((p) => patternMatches(p, s.member)));
       const { prune, watch } = stalePruneDecision(workingState.staleWatch[g.cliId], found, now);
       if (watch.members.length) workingState.staleWatch[g.cliId] = watch;
       else delete workingState.staleWatch[g.cliId];
@@ -1079,22 +1330,22 @@ async function runOnce(paths, state) {
           if (dropped.length) {
             g.members = g.members.filter((m) => !dropped.includes(m));
             g.unavailable = new Set([...(g.unavailable ?? [])].filter((m) => !dropped.includes(m)));
-            if (g.members.length < 2) { report.skipped++; continue; }
           }
         }
       }
     }
 
     // 供应商新暴露了本组模型但还不在成员里：连续两轮确认后 models+= 补进来。
-    // 只补自动组；手动组/用户自己的组不动。
-    if (cfg.addMissing !== false && servedModels?.size && g.cliId.startsWith("auto/")) {
+    // 只补自动组；手动组/用户自己的组/pattern 规则组不动。补完失败冷却一段时间再试。
+    if (cfg.addMissing !== false && servedModels?.size && g.cliId.startsWith("auto/") && !isPatternGroup) {
       workingState.addWatch ??= {};
       const nowAdded = Date.now();
       const missing = missingServedMembers(g, servedModels, nowAdded, listMaxAgeMs)
         .filter((s) => !skip.has(s.pid));
-      const { ready, watch } = watchDecision(workingState.addWatch[g.cliId], missing, nowAdded);
-      if (watch.members.length) workingState.addWatch[g.cliId] = watch;
-      else delete workingState.addWatch[g.cliId];
+      const { ready, watch } = watchDecision(workingState.addWatch[g.cliId], missing, nowAdded, 30 * 60_000, addRetryMs);
+      if (!missing.length) delete workingState.addWatch[g.cliId];
+      else if (watch.members.length) workingState.addWatch[g.cliId] = watch;
+      else if (!watch.failedAt) delete workingState.addWatch[g.cliId];
       if (ready.length) {
         if (cfg.dryRun) {
           log(`[dry-run] ${g.cliId}: 将补入新暴露成员 ${ready.join(",")}`);
@@ -1109,14 +1360,19 @@ async function runOnce(paths, state) {
             report.added++;
             log(`${g.cliId}: 补入新暴露成员 ${ready.join(",")}（provider 当前模型清单已暴露此模型）`);
           } catch (e) {
-            log(`${g.cliId}: 补入新暴露成员失败 ${e?.message ?? e}`);
+            const w = workingState.addWatch?.[g.cliId] ?? {};
+            workingState.addWatch[g.cliId] = { ...w, at: nowAdded, members: missing.map((s) => s.member), failedAt: nowAdded };
+            log(`${g.cliId}: 补入新暴露成员失败 ${e?.message ?? e}（冷却 ${Math.round(addRetryMs / 60000)} 分钟）`);
           }
         }
       }
     }
 
-    // 临期硬保障：把快到期的站置顶，走 order
-    const hard = cfg.expiring.hardPriority
+    if (g.members.length < 2) { report.skipped++; continue; }
+
+    // 临期硬保障：把快到期的站置顶，走 order。pattern 组跳过：order 写 `models=`
+    // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。
+    const hard = cfg.expiring.hardPriority && !isPatternGroup
       ? expiring
         .filter((e) => e.usd >= cfg.expiring.minUsd && e.expiresAt - Date.now() <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
@@ -1304,6 +1560,7 @@ export {
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
+  reconcileTempQuotaOff,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches };

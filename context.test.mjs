@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   parseContextRefusal, isContextRefusal, estimateInputTokens,
-  learnContextRow, learnContexts, enforceContextBody,
+  learnContextRow, learnContexts, enforceContextBody, writeContextsBack, withDefaults,
 } from './tuner-core.mjs';
 
 // 用户那条真实报错（CAIC-Metapi / deepseek-v4.1-flash）
@@ -113,4 +116,34 @@ test('enforceContextBody: max_completion_tokens 也压', () => {
   const body = { model: 'deepseek-v4.1-flash', max_completion_tokens: 383999, messages: [{ role: 'user', content: 'x'.repeat(140290 * 4) }] };
   const out = enforceContextBody(body, 'caic-metapi', 'deepseek-v4.1-flash', state, cfg);
   assert.ok(out.max_completion_tokens < 383999);
+});
+test('writeContextsBack: 写失败记冷却，同一 limit 下一轮不重复打 CLI；新 limit 立刻重试', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  const calls = join(dir, 'calls.log');
+  const fake = join(dir, 'fake-magpie.sh');
+  await writeFile(fake, '#!/bin/sh\necho "$@" >> "' + calls + '"\nexit 1\n', { mode: 0o700 });
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = fake;
+  try {
+    const st = { contexts: { jarvisai: { 'gpt-6.1-sol': { limit: 270000 } } } };
+    const cfg = withDefaults(null);
+    const logs = [];
+    const log = (...a) => logs.push(a.join(' '));
+    await writeContextsBack(st, cfg, log);
+    const info = st.contexts.jarvisai['gpt-6.1-sol'];
+    assert.equal(info.written, undefined);
+    assert.equal(info.writeFailed?.limit, 270000);
+    await writeContextsBack(st, cfg, log);
+    let lines = (await readFile(calls, 'utf8')).trim().split('\n');
+    assert.equal(lines.length, 1, '同一 limit 在冷却期内不应再打 CLI');
+    assert.ok(logs.length === 1, '失败日志只记一次');
+    info.limit = 300000;
+    await writeContextsBack(st, cfg, log);
+    lines = (await readFile(calls, 'utf8')).trim().split('\n');
+    assert.equal(lines.length, 2, 'limit 变了应立即重试');
+    assert.equal(info.writeFailed.limit, 300000);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN;
+    else process.env.MAGPIE_BIN = prevBin;
+  }
 });

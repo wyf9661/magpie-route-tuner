@@ -154,7 +154,7 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
   "stays": "turn",          // turn 一轮一换 / session 整段会话不换 / off 每次重选 / auto 缓存优先
   "exponents": { "quality": 1, "balance": 1, "price": 1 },
   "balanceRefUsd": 20,
-  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 1.2, "minUsd": 0.3, "stopUsd": 0.3, "hardPriority": false, "stopRouting": true, "manual": [] },
+  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 2, "minUsd": 0.3, "stopUsd": 0.3, "hardPriority": false, "stopRouting": true, "manual": [] },
   "skipProviders": [],
   "onlyGroups": [],
   "pruneStale": true,               // 摘除上游已下线的自动组成员（见上）

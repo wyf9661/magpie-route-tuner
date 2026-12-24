@@ -928,7 +928,9 @@ function enforceContextBody(body, providerId, model, state, cfg) {
 }
 
 // 回写：学到的上限 → magpie model context <pid>/<model> <n>。只在变化时写，
-// 免得每 5 分钟打一遍 CLI。written 记上次写过的值。
+// 免得每 5 分钟打一遍 CLI。written 记上次写过的值；写失败（provider 已删、站点
+// 不认这个模型）记 writeFailed，同一 limit 隔 6 小时再试，避免每轮刷 CLI 和日志。
+const CONTEXT_WRITE_RETRY_MS = 6 * 3600_000;
 async function writeContextsBack(state, cfg, log) {
   if (cfg?.contexts?.writeBack === false) return [];
   const written = [];
@@ -936,12 +938,16 @@ async function writeContextsBack(state, cfg, log) {
     for (const [model, info] of Object.entries(models ?? {})) {
       const limit = info?.limit;
       if (!(limit > 0) || info?.written === limit) continue;
+      const failed = info?.writeFailed;
+      if (failed && failed.limit === limit && Date.now() - Number(failed.at ?? 0) < CONTEXT_WRITE_RETRY_MS) continue;
       try {
         await runMagpie(["model", "context", `${pid}/${model}`, String(limit)], 20000);
         info.written = limit;
+        delete info.writeFailed;
         written.push(`${pid}/${model}=${limit}`);
       } catch (e) {
-        log?.(`context 回写失败 ${pid}/${model}: ${String(e?.message ?? e).slice(0, 80)}`);
+        info.writeFailed = { limit, at: Date.now() };
+        log?.(`context 回写失败 ${pid}/${model}: ${String(e?.message ?? e).slice(0, 80)}（6h 后重试）`);
       }
     }
   }
@@ -1197,6 +1203,15 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
   return result;
 }
 
+function resolveExpiringProviders(expiring, index) {
+  for (const e of expiring ?? []) {
+    if (!e || typeof e.providerId !== "string" || !e.providerId || !index) continue;
+    const pid = resolvePid(e.providerId, index);
+    if (pid) e.providerId = pid;
+  }
+  return expiring;
+}
+
 async function runOnce(paths, state) {
   const raw = await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
@@ -1234,6 +1249,10 @@ async function runOnce(paths, state) {
   const balances = await loadBalances(paths, cfg, index);
   const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
+  // quotas.json 里的 provider 可能是改名前的旧 id（原 provider 改名后 usage/quotas
+  // 仍留旧名），按 index（host 别名 / 唯一前缀）对到现在的 provider id，否则余额、
+  // 权重打分和临时额度暂停都认不出来。
+  resolveExpiringProviders(expiring, index);
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
   // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
   // 「一次调用」就停，不留到 0 去扣永久额度。
@@ -1506,10 +1525,20 @@ async function acquireLease(paths) {
       return { close: async () => {}, dir, owner, token };
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      let lock;
-      try { lock = JSON.parse(await readFile(owner, "utf8")); } catch { continue; }
-      try { process.kill(lock.pid, 0); return null; }
-      catch (err) { if (err.code !== "ESRCH") return null; }
+      let lock = null;
+      try { lock = JSON.parse(await readFile(owner, "utf8")); } catch { /* missing or torn owner */ }
+      if (lock && Number.isFinite(Number(lock.pid))) {
+        try { process.kill(lock.pid, 0); return null; }
+        catch (err) { if (err.code !== "ESRCH") return null; }
+      } else {
+        // A crash between mkdir and write(owner) leaves an empty lock dir behind.
+        // Give a fresh one a minute (another process may be writing it now);
+        // reclaim an old one instead of waiting for it forever.
+        try {
+          const st = await stat(dir);
+          if (Date.now() - st.mtimeMs < 60_000) return null;
+        } catch (err) { if (err.code === "ENOENT") continue; return null; }
+      }
       const stale = `${dir}.stale-${randomUUID()}`;
       try {
         await rename(dir, stale);
@@ -1528,6 +1557,9 @@ async function releaseLease(lease) {
     if (lock.token === lease.token) {
       const released = `${lease.dir}.released-${randomUUID()}`;
       await rename(lease.dir, released);
+      // rmdir needs the dir empty: remove owner.json first (leaving it made every
+      // tick leak a scheduler.lock.d.released-* directory).
+      await unlink(join(released, "owner.json")).catch(() => {});
       await rmdir(released).catch(() => {});
     }
   } catch { /* reclaimed or already released */ }
@@ -1549,5 +1581,6 @@ export {
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
   reconcileTempQuotaPause,
 };
+export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches };

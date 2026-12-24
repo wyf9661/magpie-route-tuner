@@ -355,3 +355,14 @@ test('reconcileTempQuotaPause: 人工把模型/开关改回去 → 放弃接管�
     else process.env.MAGPIE_BIN = prevBin;
   }
 });
+
+test('resolveExpiringProviders: quotas 里的旧 provider 名按 index 对到现名', async () => {
+  const { resolveExpiringProviders } = await import('./tuner-core.mjs');
+  const index = { ids: new Set(['chatflowsai', 'igrok']), alias: new Map([['chatflows', 'chatflowsai']]) };
+  const out = resolveExpiringProviders([
+    { providerId: 'chatflows', usd: 1 },
+    { providerId: 'chatflowsai', usd: 1 },
+    { providerId: 'unknown', usd: 1 },
+  ], index);
+  assert.deepEqual(out.map((e) => e.providerId), ['chatflowsai', 'chatflowsai', 'unknown']);
+});

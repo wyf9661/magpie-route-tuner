@@ -1282,15 +1282,6 @@ async function runOnce(paths, state) {
     if (only.size && !only.has(g.cliId)) { report.skipped++; continue; }
     if (g.members.every((m) => skip.has(m.split("/")[0]))) { report.skipped++; continue; }
     const isPatternGroup = (g.patterns?.length ?? 0) > 0;
-    workingState.shrinkWatch ??= {};
-    const guard = shrinkGuard(workingState.applied?.[g.cliId]?.weights, g.members, workingState.shrinkWatch[g.cliId]);
-    if (guard.watch) workingState.shrinkWatch[g.cliId] = guard.watch;
-    else delete workingState.shrinkWatch[g.cliId];
-    if (guard.skip) {
-      log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
-      report.skipped++;
-      continue;
-    }
 
     // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
     // 由 magpie 每次读组时按当前服务目录实时算出，只摘「显式命名且不被 pattern 覆盖」的）。
@@ -1374,7 +1365,24 @@ async function runOnce(paths, state) {
       }
     }
 
-    if (g.members.length < 2) { report.skipped++; continue; }
+    if (g.members.length < 2) {
+      delete workingState.shrinkWatch?.[g.cliId];
+      report.skipped++;
+      continue;
+    }
+
+    // 成员目录守卫放在 prune/add 之后：成员暂时缺失（插件 provider 重启）时挡的是
+    // 权重/顺序写入，不能把摘除/补入也挡掉——否则只剩 1 个成员的组每轮交替 skip，
+    // addMissing 永远跑不到。pruneStale 自己会跳过不可用/清单缺失的 provider，安全。
+    workingState.shrinkWatch ??= {};
+    const guard = shrinkGuard(workingState.applied?.[g.cliId]?.weights, g.members, workingState.shrinkWatch[g.cliId]);
+    if (guard.watch) workingState.shrinkWatch[g.cliId] = guard.watch;
+    else delete workingState.shrinkWatch[g.cliId];
+    if (guard.skip) {
+      log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
+      report.skipped++;
+      continue;
+    }
 
     // 临期硬保障：把快到期的站置顶，走 order。pattern 组跳过：order 写 `models=`
     // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。

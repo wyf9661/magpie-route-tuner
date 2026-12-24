@@ -122,11 +122,11 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
 - 额度有两个来源，合并去重：① `newapi-checkin/state.json` 的 `tempQuota`（非 nativeProvider 站）；② 网关 `quotas.json` 的「临时额度」窗口（igrok 这类 nativeProvider 站——newapi-checkin 的轮询跳过它们，但网关轮询 per-site usage 把额度写进了 quotas.json）。也可在 `expiring.manual` 手写。
 - 24h 内到期 → 只做有限权重加成（最多 1.2 倍）。
 - 只有显式开启 `hardPriority` 时，2h 内到期才切 `routing=order` 置顶。默认关闭，防止单站集中消耗。
-- **额度不够一次调用就真正停调**：per-provider 阈值 = 该站近期单次调用成本（`(in + out + cache_read×0.1 + cache_write×1.25) × 倍率 / 500000`，下限 $0.02），临时额度 `available` 低于它时对 `quotas.json` 的 nativeProvider 站执行 `magpie provider off <pid> --for <stopOffFor>`（默认 `1h`），立即落盘 `state.tempQuotaOff`，不再发任何请求、也不扣永久余额。
-  - 关掉期间网关不再轮询该站 usage 卡（`subscription_usage.go` `hidden[p.ID]=p.Off`），所以停调用的是**定时** `--for 1h`：到点 magpie 自动唤醒，新读数进来后下一轮决定「已恢复 → 保持启用」还是「仍不足 → 继续关」；唤醒后 `stopOffGraceMinutes`（默认 15）内还没新读数也继续关。
-  - 只接管本插件自己关掉的 provider：`providers.json` 的 `edited` 在停调后被人工改过 → 放弃接管，不自动 on/off（不覆盖人工）；也不碰 newapi-checkin 自己管的 tempQuota 站。`stopOff: false` 或 `stopUsd: 0` 关闭停调并把本插件关掉的站放回启用。
+- **额度不够一次调用就暂停路由（供应商保持启用）**：per-provider 阈值 = 该站近期单次调用成本（`(in + out + cache_read×0.1 + cache_write×1.25) × 倍率 / 500000`，下限 $0.02），临时额度 `available` 低于它时对 `quotas.json` 的 nativeProvider 站执行 `magpie provider models <pid> none`（magpie 原生的 Select none；供应商列表上显示「仅看用量」）。**不关供应商**：卡片照常启用、余额与用量照常刷新，但它的所有模型不算 served —— 不列出、不进任何路由组/回退、也不被 `provider/model` 直连命中，所以不再发请求、不扣永久额度。暂停记录含暂停前的模型选择与 `edited`，记在 `state.tempQuotaPaused`，命令成功后立即落盘。
+  - 恢复时按暂停前记下的模型选择还原（`all` / `best` / `free` / 原来的命名列表）；条件是读到新鲜的「临时额度」读数 `>= 暂停前算出的阈值`。provider 一直启用，usage 卡照常刷新（约每分钟），不需要定时唤醒。
+  - 只接管本插件自己按成「仅看用量」的 provider：人工把模型选回来（`noModels` 不再是 true）或被人工 off → 放弃接管并清账（不看 `edited`，别的操作顺手保存 provider 不会让站永远停在仅看用量）；人工 off、人工 Select none 的站不接管；newapi-checkin 自己管的 tempQuota 站也不碰。`stopRouting: false`（或 `stopUsd: 0`）关闭暂停路由并还原本插件暂停的站。旧版 `state.tempQuotaOff` 会先 `provider on` 再按新机制重来。
   - `scoreGroup` 的 `depletedTemp` 仍把该站权重压到 minWeight 作第二道闸。
-- `newapi-checkin` 采集签到/grants 并管理自己 tempQuota 站的 `off`；nativeProvider 站的临时额度停调与恢复由 route-tuner 负责；组配置始终由 `route-tuner` 写。
+- `newapi-checkin` 采集签到/grants 并管理自己 tempQuota 站的 `off`；nativeProvider 站的临时额度暂停路由与恢复由 route-tuner 负责；组配置始终由 `route-tuner` 写。
 
 ## 配置 `config.json`
 
@@ -154,7 +154,7 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
   "stays": "turn",          // turn 一轮一换 / session 整段会话不换 / off 每次重选 / auto 缓存优先
   "exponents": { "quality": 1, "balance": 1, "price": 1 },
   "balanceRefUsd": 20,
-  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 1.2, "minUsd": 0.3, "stopUsd": 0.3, "hardPriority": false, "stopOff": true, "stopOffFor": "1h", "stopOffGraceMinutes": 15, "manual": [] },
+  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 1.2, "minUsd": 0.3, "stopUsd": 0.3, "hardPriority": false, "stopRouting": true, "manual": [] },
   "skipProviders": [],
   "onlyGroups": [],
   "pruneStale": true,               // 摘除上游已下线的自动组成员（见上）

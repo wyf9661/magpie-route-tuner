@@ -75,7 +75,7 @@ const DEFAULTS = {
   health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
-  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopOff: true, stopOffFor: "1h", stopOffGraceMinutes: 15, manual: [] },
+  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
@@ -1053,157 +1053,144 @@ async function reconcileManaged(paths, cfg, log) {
   return report;
 }
 
-// 临时额度不够一次调用：stopOff 通过 magpie provider off/on 真正停调/恢复，
-// 而不是只把权重压到 minWeight（权重 1 在加权轮转里仍会拿到请求）。
-// 只接管本插件自己关掉的 provider（state.tempQuotaOff），不覆盖人工 off，
-// 也不碰 newapi-checkin 自己在管的 tempQuota 站点。
-// 关掉期间网关不再轮询该站的 usage 卡（subscription_usage.go: hidden[p.ID]=p.Off），
-// 所以停调用 `--for <stopOffFor>`（默认 1h）：到点 magpie 自动唤醒，新读数进来后由本函数
-// 决定「额度已恢复保持开」还是「仍不足继续关」。
-async function reconcileTempQuotaOff(paths, cfg, state, expiring, log) {
+// 临时额度不够一次调用：不关供应商（off 会让供应商界面禁用、usage 卡也不再刷新），
+// 而是用 magpie 原生的「provider models <id> none」（编辑器里的 Select none、列表上的
+// 「仅看用量」）：供应商保持启用，余额与用量照常读，但它的模型不列出、不进任何路由组或
+// 回退、也不被 provider/model 直连命中 —— 界面不禁用，只是不路由。
+// 只接管本插件自己按过的 provider（state.tempQuotaPaused）；人工 off、人工 Select none
+// 不碰，newapi-checkin 自己管的 tempQuota 站也不碰。恢复时按暂停前记下的模型选择
+// （all / best / free / 命名列表）原样还原；恢复条件是读到一个新鲜的临时额度读数
+// >= 暂停前按单次调用成本算出的阈值（provider 一直启用，网关照常刷新 usage 卡）。
+async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
   const skip = new Set(cfg.skipProviders ?? []);
   const accounts = await readJson(paths.accounts, null);
   const checkinManaged = new Set((accounts?.accounts ?? [])
     .filter((a) => a?.tempQuota === true && a?.nativeProvider !== true && a?.routeEnabled !== false)
     .map((a) => a.providerId).filter(Boolean));
-  const providersDoc = await readJson(paths.providers, null);
-  const providerOf = new Map((providersDoc?.providers ?? []).filter((p) => p?.id).map((p) => [p.id, p]));
-  const offNow = new Set([...providerOf.values()].filter((p) => p?.off === true).map((p) => p.id));
-  const quotas = await readJson(paths.quotas, null);
-  const freshQuotaOf = (pid) => {
-    for (const entry of Object.values(quotas ?? {})) {
-      if (entry?.quota?.provider !== pid || !isFreshQuota(entry, Date.now())) continue;
-      const win = (entry.quota.windows ?? []).find((w) => /临时额度/.test(String(w?.name ?? "")));
-      if (!win) continue;
-      const at = Date.parse(win.resetsAt ?? "");
-      if (Number.isFinite(at) && at <= Date.now()) continue; // 过期窗口的旧读数不算恢复
-      const parsed = parseTempQuotaDisplay(win.display);
-      if (parsed) return parsed;
+  let providersDoc = await readJson(paths.providers, null);
+  const providerOf = (pid) => (providersDoc?.providers ?? []).find((p) => p?.id === pid);
+  state.tempQuotaPaused ??= {};
+  // 旧版（曾用 magpie provider off --for 停调）的 state.tempQuotaOff：把本插件关掉的
+  // provider 放回启用，再由本函数按新方式重新暂停（保持启用、仅不路由）。
+  if (state.tempQuotaOff && typeof state.tempQuotaOff === "object") {
+    for (const pid of Object.keys(state.tempQuotaOff)) {
+      const rec = state.tempQuotaOff[pid] ?? {};
+      const cur = providerOf(pid);
+      if (cur?.off === true && !cfg.dryRun && (!rec.edited || !cur.edited || cur.edited === rec.edited)) {
+        try {
+          await runMagpie(["provider", "on", pid], 30000);
+          providersDoc = await readJson(paths.providers, null);
+          log(`${pid}: 迁移旧停调：magpie provider on ${pid}（改用仅看用量暂停路由）`);
+        } catch (err) { log(`迁移旧停调 ${pid} 失败：${err?.message ?? err}`); }
+      }
     }
-    return null;
-  };
-  state.tempQuotaOff ??= {};
-  const result = { stopped: [], resumed: [] };
+    delete state.tempQuotaOff;
+  }
+  const result = { paused: [], resumed: [] };
   const stopUsd = Number(cfg.expiring?.stopUsd ?? 0.3);
-  const stopEnabled = cfg.expiring?.stopOff !== false && stopUsd > 0;
-  const rawFor = cfg.expiring?.stopOffFor === undefined ? "1h" : cfg.expiring?.stopOffFor;
-  const stopOffFor = rawFor ? String(rawFor).trim() : "";
-  const graceMs = Math.max(0, Number(cfg.expiring?.stopOffGraceMinutes ?? 15)) * 60_000;
-  const forMs = (spec) => {
-    const m = String(spec ?? "").match(/^(\d+)\s*([hdm])$/i);
-    if (!m) return 0;
-    return Number(m[1]) * (m[2].toLowerCase() === "h" ? 3600_000 : m[2].toLowerCase() === "d" ? 24 * 3600_000 : 60_000);
-  };
+  const enabled = cfg.expiring?.stopRouting !== false && stopUsd > 0;
   let changed = false;
   const persist = async () => {
     if (cfg.dryRun || !changed) return;
     changed = false;
     try { await writeJsonAtomic(paths.state, state); }
-    catch (err) { log?.(`临时额度停调状态写盘失败：${err?.message ?? err}`); }
+    catch (err) { log?.(`临时额度暂停记录写盘失败：${err?.message ?? err}`); }
   };
-  if (stopEnabled) {
+  // 该 provider 的临时额度读数：quotas.json 里新鲜的「临时额度」窗口；窗口已过期或
+  // 没有新鲜读数时返回 null（等网关下次刷新）。
+  const freshTempQuota = async (pid) => {
+    const quotas = await readJson(paths.quotas, null);
+    let best = null;
+    for (const entry of Object.values(quotas ?? {})) {
+      if (entry?.quota?.provider !== pid || !isFreshQuota(entry, Date.now())) continue;
+      const win = (entry.quota.windows ?? []).find((w) => /临时额度/.test(String(w?.name ?? "")));
+      if (!win) continue;
+      const at = Date.parse(win.resetsAt ?? "");
+      if (Number.isFinite(at) && at <= Date.now()) continue; // 过期窗口的旧读数不算
+      const parsed = parseTempQuotaDisplay(win.display);
+      const ts = Date.parse(entry.at ?? "") || 0;
+      if (parsed && (!best || ts > best.ts)) best = { ts, parsed };
+    }
+    return best?.parsed ?? null;
+  };
+  if (enabled) {
     for (const e of expiring ?? []) {
       const pid = e.providerId;
       if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
       const threshold = e.stopUsd ?? stopUsd;
       if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
-      if (offNow.has(pid) || state.tempQuotaOff[pid]) continue; // 已关（人工/其它插件/本插件）不重复接管
+      if (state.tempQuotaPaused[pid]) continue;
+      const cur = providerOf(pid);
+      if (!cur) continue;
+      if (cur.off === true || cur.noModels === true) continue; // 人工/其它机制的状态，不接管
       if (cfg.dryRun) {
-        result.stopped.push(pid);
-        log(`[dry-run] 临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}` : ""}`);
+        result.paused.push(pid);
+        log(`[dry-run] 临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider models ${pid} none（保持启用，仅不路由）`);
         continue;
       }
-      const args = ["provider", "off", pid];
-      if (stopOffFor) args.push("--for", stopOffFor);
+      const saved = {
+        models: Array.isArray(cur.models) && cur.models.length ? [...cur.models] : null,
+        bestInFamily: cur.bestInFamily === true,
+        freeOnly: cur.freeOnly === true,
+      };
       try {
-        await runMagpie(args, 30000);
-        state.tempQuotaOff[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, for: stopOffFor || null, edited: null };
-        const after = await readJson(paths.providers, null);
-        const cur = (after?.providers ?? []).find((p) => p?.id === pid);
-        if (cur?.edited) state.tempQuotaOff[pid].edited = cur.edited;
+        await runMagpie(["provider", "models", pid, "none"], 30000);
+        providersDoc = await readJson(paths.providers, null);
+        const after = providerOf(pid);
+        state.tempQuotaPaused[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: after?.edited ?? null };
         changed = true;
-        offNow.add(pid);
-        result.stopped.push(pid);
-        log(`临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}（到点自动唤醒复查）` : ""}，停止调度`);
+        await persist();
+        result.paused.push(pid);
+        log(`临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：${pid} 暂停路由（供应商保持启用，模型仅看用量）`);
       } catch (err) {
-        log(`停调 ${pid} 失败：${err?.message ?? err}`);
+        log(`暂停路由 ${pid} 失败：${err?.message ?? err}`);
       }
     }
     await persist();
   }
-  for (const pid of Object.keys(state.tempQuotaOff)) {
-    const recorded = state.tempQuotaOff[pid] ?? {};
-    if (skip.has(pid)) continue;
-    const cur = providerOf.get(pid);
-    const isOff = offNow.has(pid);
-    // 人工动过开关（providers.json edited 变了）：放弃接管，不自动 on/off。
-    if (recorded.edited && cur?.edited && cur.edited !== recorded.edited) {
-      delete state.tempQuotaOff[pid];
-      changed = true;
-      log(`${pid}: 停调后 provider 被人工改过（edited 变化），放弃接管`);
+  for (const pid of Object.keys(state.tempQuotaPaused)) {
+    const recorded = state.tempQuotaPaused[pid] ?? {};
+    const cur = providerOf(pid);
+    if (!cur) { delete state.tempQuotaPaused[pid]; changed = true; continue; }
+    // 只看可见状态，不看 edited：别的操作可能顺手保存 provider 把 edited 改了；
+    // 人工把模型选回来（noModels 不再是 true）或把 provider 关了，才放弃接管。
+    if (cur.off === true) {
+      delete state.tempQuotaPaused[pid]; changed = true;
+      log(`${pid}: provider 已被关闭，放弃接管（不再还原模型选择）`);
       continue;
     }
-    if (!stopEnabled) {
-      // 功能关闭：把本插件关掉的站放回去。
-      if (!isOff) { delete state.tempQuotaOff[pid]; changed = true; continue; }
-      if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] stopOff 已关闭：magpie provider on ${pid}`); continue; }
-      try {
-        await runMagpie(["provider", "on", pid], 30000);
-        delete state.tempQuotaOff[pid];
-        changed = true;
-        offNow.delete(pid);
-        result.resumed.push(pid);
-        log(`stopOff 已关闭：magpie provider on ${pid}`);
-      } catch (err) { log(`恢复 ${pid} 失败：${err?.message ?? err}`); }
+    if (cur.noModels !== true) {
+      delete state.tempQuotaPaused[pid]; changed = true;
+      log(`${pid}: 模型已恢复（不再是仅看用量），清掉暂停记录`);
       continue;
     }
-    const threshold = recorded.stopUsd ?? stopUsd;
-    if (isOff) {
-      const stillLow = (expiring ?? []).some((e) => e.providerId === pid && e.tempQuota && Number.isFinite(e.available) && e.available < (e.stopUsd ?? stopUsd));
-      if (stillLow) continue;
-      const parsed = freshQuotaOf(pid);
-      if (!parsed || parsed.available < threshold) continue;
-      if (cfg.dryRun) {
-        result.resumed.push(pid);
-        log(`[dry-run] 临时额度 $${parsed.available} 已恢复：magpie provider on ${pid}`);
-        continue;
-      }
-      try {
-        await runMagpie(["provider", "on", pid], 30000);
-        delete state.tempQuotaOff[pid];
-        changed = true;
-        offNow.delete(pid);
-        result.resumed.push(pid);
-        log(`临时额度 $${parsed.available} 已恢复：magpie provider on ${pid}`);
-      } catch (err) {
-        log(`恢复 ${pid} 失败：${err?.message ?? err}`);
-      }
-      continue;
+    let why = "";
+    if (!enabled) why = "stopRouting 已关闭";
+    else if (skip.has(pid)) why = "skipProviders 已包含";
+    else {
+      const parsed = await freshTempQuota(pid);
+      if (!parsed) continue; // 还没读到新的临时额度读数，等下一轮
+      const threshold = recorded.stopUsd ?? stopUsd;
+      if (!(Number.isFinite(parsed.available) && parsed.available >= threshold)) continue;
+      why = `临时额度 $${parsed.available} 已恢复`;
     }
-    // 已经不在 off 状态：可能是 --for 到点自动唤醒，或人工打开，或外部恢复。
-    const e = (expiring ?? []).find((x) => x.providerId === pid && x.tempQuota);
-    if (e && Number.isFinite(e.available) && e.available >= (e.stopUsd ?? stopUsd)) {
-      delete state.tempQuotaOff[pid];
-      changed = true;
-      log(`临时额度 $${e.available} 已恢复：${pid} 保持启用`);
-      continue;
-    }
-    if (!e) {
-      // 关闭期间网关不轮询该站 usage，唤醒后读数还没刷新：给一个刷新宽限，过后仍无读数则继续关。
-      const wokeAt = Date.parse(recorded.at ?? "") + forMs(recorded.for ?? stopOffFor) + graceMs;
-      if (Number.isFinite(wokeAt) && Date.now() < wokeAt) continue;
-    }
-    if (cfg.dryRun) { result.stopped.push(pid); log(`[dry-run] ${pid} 仍额度不足或读数未恢复：magpie provider off ${pid}${stopOffFor ? ` --for ${stopOffFor}` : ""}`); continue; }
-    const args = ["provider", "off", pid];
-    if (stopOffFor) args.push("--for", stopOffFor);
+    if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] ${why}：还原 ${pid} 的模型选择`); continue; }
+    const s = recorded.saved ?? {};
+    let args;
+    if (s.bestInFamily) args = ["provider", "models", pid, "best"];
+    else if (s.freeOnly) args = ["provider", "models", pid, "free"];
+    else if (Array.isArray(s.models) && s.models.length) args = ["provider", "models", pid, ...s.models];
+    else args = ["provider", "models", pid, "all"];
     try {
       await runMagpie(args, 30000);
-      state.tempQuotaOff[pid] = { ...recorded, at: new Date().toISOString(), for: stopOffFor || null };
+      providersDoc = await readJson(paths.providers, null);
+      delete state.tempQuotaPaused[pid];
       changed = true;
-      result.stopped.push(pid);
-      log(`${pid}: 临时额度仍不足（或读数未恢复），继续停调 provider off${stopOffFor ? ` --for ${stopOffFor}` : ""}`);
+      await persist();
+      result.resumed.push(pid);
+      log(`${why}：${pid} 恢复路由（还原模型选择）`);
     } catch (err) {
-      log(`停调 ${pid} 失败：${err?.message ?? err}`);
+      log(`恢复 ${pid} 失败：${err?.message ?? err}`);
     }
   }
   await persist();
@@ -1256,7 +1243,7 @@ async function runOnce(paths, state) {
     // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。
     if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
   }
-  await reconcileTempQuotaOff(paths, cfg, workingState, expiring, log);
+  await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log);
 
   workingState.applied ??= {};
   workingState.overrides ??= {};
@@ -1560,7 +1547,7 @@ export {
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
-  reconcileTempQuotaOff,
+  reconcileTempQuotaPause,
 };
 export { scoreGroup, actualShares, attachRouteSignals };
 export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches };

@@ -152,48 +152,6 @@ test('loadExpiring: 耗尽态哨兵撑过同轮 scoreGroup 的 now 检查', asyn
   assert.ok(other.weight > cfg.minWeight, `其他站不应被压，got ${other.weight}`);
 });
 
-test('reconcileTempQuotaOff: 耗尽 true off 并记账；恢复 true on 并清账', async () => {
-  const { reconcileTempQuotaOff } = await import('./tuner-core.mjs');
-  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
-  await mkdir(join(dir, 'route-tuner'), { recursive: true });
-  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
-  const now = Date.now();
-  const iso = (ms) => new Date(ms).toISOString();
-  const quota = (display) => ({ 'igrok/x · 95': { at: iso(Date.now()), quota: { provider: 'igrok', windows: [
-    { name: '临时额度', display, resetsAt: null },
-  ] } } });
-  const paths = pathsOf(dir);
-  const cfg = withDefaults(null);
-  const st = {};
-  const logs = [];
-  const log = (...a) => logs.push(a.join(' '));
-  // runMagpie 调 MAGPIE_BIN，测试里用假 CLI 记录 provider off/on 调用
-  const fake = join(dir, 'fake-magpie.sh');
-  await writeFile(fake, '#!/bin/sh\necho "$@" >> "' + join(dir, 'calls.log') + '"\n', { mode: 0o700 });
-  const prevBin = process.env.MAGPIE_BIN;
-  process.env.MAGPIE_BIN = fake;
-  try {
-  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
-  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: false }] }));
-  await writeFile(paths.quotas, JSON.stringify(quota('$0.00')));
-  const expiring = [{ providerId: 'igrok', usd: 0, available: 0, expiresAt: now + 24 * 3600_000, tempQuota: true, stopUsd: 0.066 }];
-  const stopped = await reconcileTempQuotaOff(paths, cfg, st, expiring, log);
-  assert.deepEqual(stopped.stopped, ['igrok']);
-  assert.ok(st.tempQuotaOff.igrok);
-  assert.ok(logs.some((l) => l.includes('magpie provider off igrok')));
-  // 恢复：$12 临时额度
-  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: true }] }));
-  await writeFile(paths.quotas, JSON.stringify(quota('$12.0835')));
-  const resumed = await reconcileTempQuotaOff(paths, cfg, st, [], log);
-  assert.deepEqual(resumed.resumed, ['igrok']);
-  assert.equal(st.tempQuotaOff.igrok, undefined);
-  assert.ok(logs.some((l) => l.includes('magpie provider on igrok')));
-  } finally {
-    if (prevBin === undefined) delete process.env.MAGPIE_BIN;
-    else process.env.MAGPIE_BIN = prevBin;
-  }
-});
-
 test('loadExpiring: 无 resetsAt 的正额度窗口也给 runOnce 判（$0.4 低于单次成本 0.5 应能停）', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'rt-'));
   await mkdir(join(dir, 'route-tuner'), { recursive: true });
@@ -212,66 +170,186 @@ test('loadExpiring: 无 resetsAt 的正额度窗口也给 runOnce 判（$0.4 低
   assert.equal(ig.available, 0.4);
 });
 
-test('reconcileTempQuotaOff: stopOff:false 释放本插件关掉的站；edited 变了视为人工接管不自动 on', async () => {
-  const { reconcileTempQuotaOff } = await import('./tuner-core.mjs');
+async function fakeMagpie(dir, paths) {
+  const calls = join(dir, 'calls.jsonl');
+  const fake = join(dir, 'fake-magpie.mjs');
+  const src = `#!/usr/bin/env node
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+const calls = ${JSON.stringify(calls)};
+const providers = ${JSON.stringify(paths.providers)};
+const args = process.argv.slice(2);
+appendFileSync(calls, JSON.stringify(args) + '\\n');
+if (args[0] === 'provider' && args[1] === 'models') {
+  const doc = JSON.parse(readFileSync(providers, 'utf8'));
+  const p = (doc.providers ?? []).find((x) => x.id === args[2]);
+  if (p) {
+    const sel = args[3];
+    if (sel === 'none') { p.noModels = true; delete p.models; delete p.bestInFamily; delete p.freeOnly; }
+    else if (sel === 'all') { delete p.noModels; delete p.models; delete p.bestInFamily; delete p.freeOnly; }
+    else if (sel === 'best') { delete p.noModels; delete p.models; delete p.freeOnly; p.bestInFamily = true; }
+    else if (sel === 'free') { delete p.noModels; delete p.models; delete p.bestInFamily; p.freeOnly = true; }
+    else { delete p.noModels; delete p.bestInFamily; delete p.freeOnly; p.models = args.slice(3); }
+    p.edited = new Date(Date.now()).toISOString() + Math.random().toString(36).slice(2, 6);
+    writeFileSync(providers, JSON.stringify(doc));
+  }
+}
+`;
+  await writeFile(fake, src, { mode: 0o700 });
+  return calls;
+}
+
+const readCalls = async (calls) => {
+  try {
+    return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch { return []; }
+};
+
+test('reconcileTempQuotaPause: 耗尽 → provider models none（保持启用）并落盘；恢复 → 按原选择还原并清账', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
   const dir = await mkdtemp(join(tmpdir(), 'rt-'));
   await mkdir(join(dir, 'route-tuner'), { recursive: true });
   await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const now = Date.now();
   const iso = (ms) => new Date(ms).toISOString();
-  const quota = (display) => ({ 'igrok/x': { at: iso(Date.now()), quota: { provider: 'igrok', windows: [
+  const quota = (display) => ({ 'igrok/x · 95': { at: iso(Date.now()), quota: { provider: 'igrok', windows: [
     { name: '临时额度', display, resetsAt: null },
   ] } } });
-  const paths = pathsOf(dir);
-  const fake = join(dir, 'fake-magpie.sh');
-  const calls = join(dir, 'calls.log');
-  await writeFile(fake, '#!/bin/sh\necho "$@" >> "' + calls + '"\n', { mode: 0o700 });
+  const calls = await fakeMagpie(dir, paths);
   await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'igrok', off: false, models: ['deepseek-v4.1-flash', 'grok-4.6'], edited: 't0' },
+  ] }));
   await writeFile(paths.quotas, JSON.stringify(quota('$0.00')));
   const prevBin = process.env.MAGPIE_BIN;
-  process.env.MAGPIE_BIN = fake;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
   try {
-    // 情况 1：停调后人工改过 provider（edited 变了）→ 放弃接管，不 on 不 off
-    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: true, edited: '2026-12-24T09:00:00Z' }] }));
-    const st = { tempQuotaOff: { igrok: { at: iso(Date.now()), stopUsd: 0.066, for: '1h', edited: '2026-12-24T08:00:00Z' } } };
-    const r1 = await reconcileTempQuotaOff(paths, withDefaults(null), st, [], () => {});
-    assert.deepEqual(r1.resumed, []);
-    assert.equal(st.tempQuotaOff.igrok, undefined);
-    // 情况 2：stopOff:false → 把本插件关着的 provider on 回来
-    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: true, edited: '2026-12-24T09:00:00Z' }] }));
-    const st2 = { tempQuotaOff: { igrok: { at: iso(Date.now()), stopUsd: 0.066, for: '1h' } } };
-    const cfgOff = withDefaults({ expiring: { stopOff: false } });
-    const r2 = await reconcileTempQuotaOff(paths, cfgOff, st2, [], () => {});
+    const st = {};
+    const logs = [];
+    const log = (...a) => logs.push(a.join(' '));
+    const expiring = [{ providerId: 'igrok', usd: 0, available: 0, expiresAt: now + 24 * 3600_000, tempQuota: true, stopUsd: 0.066 }];
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, log);
+    assert.deepEqual(r.paused, ['igrok']);
+    assert.deepEqual(st.tempQuotaPaused.igrok.saved, { models: ['deepseek-v4.1-flash', 'grok-4.6'], bestInFamily: false, freeOnly: false });
+    const mid = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];
+    assert.equal(mid.noModels, true, 'providers.json 应切成仅看用量');
+    assert.ok(!mid.off, 'provider 必须保持启用，不是 off');
+    assert.ok(JSON.parse(await readFile(paths.state, 'utf8')).tempQuotaPaused.igrok, '暂停后应立即落盘 state.json');
+    let cs = await readCalls(calls);
+    assert.deepEqual(cs[0], ['provider', 'models', 'igrok', 'none']);
+    // 恢复：临时额度回来
+    await writeFile(paths.quotas, JSON.stringify(quota('$12.0835')));
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
     assert.deepEqual(r2.resumed, ['igrok']);
-    assert.equal(st2.tempQuotaOff.igrok, undefined);
+    assert.equal(st.tempQuotaPaused.igrok, undefined);
+    const end = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];
+    assert.equal(end.noModels, undefined);
+    assert.deepEqual(end.models, ['deepseek-v4.1-flash', 'grok-4.6']);
+    cs = await readCalls(calls);
+    assert.deepEqual(cs[1], ['provider', 'models', 'igrok', 'deepseek-v4.1-flash', 'grok-4.6']);
   } finally {
     if (prevBin === undefined) delete process.env.MAGPIE_BIN;
     else process.env.MAGPIE_BIN = prevBin;
   }
 });
 
-test('reconcileTempQuotaOff: 用 --for 定时停调并在 guard 内持久化 state', async () => {
-  const { reconcileTempQuotaOff } = await import('./tuner-core.mjs');
+test('reconcileTempQuotaPause: 原选择是默认/best/free → 恢复分别用 all/best/free', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
   const dir = await mkdtemp(join(tmpdir(), 'rt-'));
   await mkdir(join(dir, 'route-tuner'), { recursive: true });
   await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
   const paths = pathsOf(dir);
-  const fake = join(dir, 'fake-magpie.sh');
-  const calls = join(dir, 'calls.log');
-  await writeFile(fake, '#!/bin/sh\necho "$@" >> "' + calls + '"\n', { mode: 0o700 });
+  const quota = (display) => ({
+    'a/x': { at: new Date().toISOString(), quota: { provider: 'plain', windows: [{ name: '临时额度', display, resetsAt: null }] } },
+  });
+  const calls = await fakeMagpie(dir, paths);
   await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
-  await writeFile(paths.quotas, JSON.stringify({}));
-  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', off: false }] }));
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'plain', off: false, edited: 't0' },
+    { id: 'best', off: false, bestInFamily: true, edited: 't0' },
+    { id: 'free', off: false, freeOnly: true, edited: 't0' },
+  ] }));
+  await writeFile(paths.quotas, JSON.stringify(quota('$0.00')));
   const prevBin = process.env.MAGPIE_BIN;
-  process.env.MAGPIE_BIN = fake;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
   try {
     const st = {};
-    const expiring = [{ providerId: 'igrok', usd: 0, available: 0.4, tempQuota: true, stopUsd: 0.5, expiresAt: Date.now() + 24 * 3600_000 }];
-    const r = await reconcileTempQuotaOff(paths, withDefaults(null), st, expiring, () => {});
-    assert.deepEqual(r.stopped, ['igrok']);
-    const logged = (await readFile(calls, 'utf8')).trim();
-    assert.ok(logged.includes('provider off igrok --for 1h'), logged);
-    const onDisk = JSON.parse(await readFile(paths.state, 'utf8'));
-    assert.ok(onDisk.tempQuotaOff.igrok, '停调后应立即落盘 state.json，避免中途异常丢 ownership');
+    const expiring = ['plain', 'best', 'free'].map((pid) => ({ providerId: pid, usd: 0, available: 0, expiresAt: Date.now() + 3600_000, tempQuota: true, stopUsd: 0.066 }));
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, () => {});
+    assert.deepEqual(r.paused.sort(), ['best', 'free', 'plain']);
+    const doc = JSON.parse(await readFile(paths.providers, 'utf8')).providers;
+    assert.ok(doc.every((p) => p.noModels === true && !p.off), '三个都应切成仅看用量且保持启用');
+    // 给每个站恢复额度
+    const quotas = {};
+    for (const pid of ['plain', 'best', 'free']) quotas[pid + '/x'] = { at: new Date().toISOString(), quota: { provider: pid, windows: [{ name: '临时额度', display: '$9', resetsAt: null }] } };
+    await writeFile(paths.quotas, JSON.stringify(quotas));
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r2.resumed.sort(), ['best', 'free', 'plain']);
+    assert.deepEqual(st.tempQuotaPaused, {});
+    const cs = await readCalls(calls);
+    const restores = cs.filter((a) => a[0] === 'provider' && a[1] === 'models' && a[3] !== 'none');
+    assert.deepEqual(restores.find((a) => a[2] === 'plain'), ['provider', 'models', 'plain', 'all']);
+    assert.deepEqual(restores.find((a) => a[2] === 'best'), ['provider', 'models', 'best', 'best']);
+    assert.deepEqual(restores.find((a) => a[2] === 'free'), ['provider', 'models', 'free', 'free']);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN;
+    else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 人工把模型/开关改回去 → 放弃接管不覆盖；edited 变化但仍是仅看用量 → 继续接管；stopRouting:false → 释放并还原；人工 off 或已仅看用量不接管', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = await fakeMagpie(dir, paths);
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.quotas, JSON.stringify({}));
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(dir, 'fake-magpie.mjs');
+  try {
+    // 情况 1：人工把模型选回来（noModels 不再是 true）→ 清账，不碰 provider
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', models: ['m'], edited: 't2' }] }));
+    const st = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: ['m'] }, edited: 't1' } } };
+    const r1 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r1.resumed, []);
+    assert.deepEqual(st.tempQuotaPaused, {});
+    assert.equal((await readCalls(calls)).length, 0);
+    // 情况 2：人工把 provider 关了 → 放弃接管，不还原模型选择
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', noModels: true, off: true, edited: 't1' }] }));
+    const st2 = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: ['m'] }, edited: 't1' } } };
+    await reconcileTempQuotaPause(paths, withDefaults(null), st2, [], () => {});
+    assert.deepEqual(st2.tempQuotaPaused, {});
+    assert.equal((await readCalls(calls)).length, 0);
+    // 情况 3：edited 变了（例如别的操作保存了 provider）但仍是仅看用量 → 继续接管，额度恢复时还原
+    const quota = (display, pid) => ({ [pid + '/x']: { at: new Date().toISOString(), quota: { provider: pid, windows: [{ name: '临时额度', display, resetsAt: null }] } } });
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', noModels: true, edited: 't9' }] }));
+    await writeFile(paths.quotas, JSON.stringify(quota('$9', 'igrok')));
+    const st3 = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: ['m1', 'm2'] }, edited: 't1' } } };
+    const r3 = await reconcileTempQuotaPause(paths, withDefaults(null), st3, [], () => {});
+    assert.deepEqual(r3.resumed, ['igrok']);
+    assert.deepEqual(st3.tempQuotaPaused, {});
+    assert.deepEqual((await readCalls(calls)).at(-1), ['provider', 'models', 'igrok', 'm1', 'm2']);
+    // 情况 4：stopRouting:false → 还原暂停前的选择（默认 all）
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', noModels: true, edited: 't1' }] }));
+    await writeFile(paths.quotas, JSON.stringify({}));
+    const st4 = { tempQuotaPaused: { igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: null }, edited: 't1' } } };
+    const r4 = await reconcileTempQuotaPause(paths, withDefaults({ expiring: { stopRouting: false } }), st4, [], () => {});
+    assert.deepEqual(r4.resumed, ['igrok']);
+    assert.deepEqual(st4.tempQuotaPaused, {});
+    assert.deepEqual((await readCalls(calls)).at(-1), ['provider', 'models', 'igrok', 'all']);
+    // 情况 5：人工已 off / 已 Select none 的站，低额度也不接管
+    await writeFile(paths.providers, JSON.stringify({ providers: [
+      { id: 'manualoff', off: true, edited: 't1' },
+      { id: 'manualnone', noModels: true, edited: 't1' },
+    ] }));
+    const st5 = {};
+    const expiring = ['manualoff', 'manualnone'].map((pid) => ({ providerId: pid, usd: 0, available: 0, expiresAt: Date.now() + 3600_000, tempQuota: true, stopUsd: 0.066 }));
+    const oldCalls = (await readCalls(calls)).length;
+    const r5 = await reconcileTempQuotaPause(paths, withDefaults(null), st5, expiring, () => {});
+    assert.deepEqual(r5.paused, []);
+    assert.equal((await readCalls(calls)).length, oldCalls);
   } finally {
     if (prevBin === undefined) delete process.env.MAGPIE_BIN;
     else process.env.MAGPIE_BIN = prevBin;

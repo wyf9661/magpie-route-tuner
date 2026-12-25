@@ -389,3 +389,16 @@ test('parseGroupsCli: 含 * 的 glob（不以 * 开头）与 free: 识别为 pat
 	assert.equal(__test.patternMatches('re:(?!.*flash).*glm.*','igrok/glm-5.3-flash'),false);
 	assert.equal(__test.patternMatches('re:(unclosed','igrok/glm'),true); // 读不懂的保守 true
 });
+
+test('usageStats and config use one 24h half-life, including invalid overrides', () => {
+  const index = { ids: new Set(['a']), alias: new Map() };
+  const rows = [{ t: new Date(Date.now() - 24 * 3600_000).toISOString(), provider: 'a', model: 'm', status: 200 }];
+  const mass = (...hours) => __test.usageStats(rows, index, ...hours).get('a/m').n;
+  assert.ok(Math.abs(mass() - 0.5) < 0.0001);
+  for (const halfLifeHours of [undefined, null, 0, -1, 'bad', Infinity]) {
+    const cfg = __test.withDefaults({ windowHours: 24, halfLifeHours });
+    assert.equal(cfg.halfLifeHours, 24);
+    assert.ok(Math.abs(mass(cfg.halfLifeHours) - 0.5) < 0.0001);
+  }
+  assert.ok(Math.abs(mass(__test.withDefaults({ halfLifeHours: 6 }).halfLifeHours) - 0.0625) < 0.0001);
+});

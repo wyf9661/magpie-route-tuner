@@ -32,6 +32,7 @@ import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir, stat 
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { clampContext, contextPolicy, estimateInputTokens, parseContextRefusal, isContextRefusal } from "./context-policy.mjs";
 import { scoreGroup, actualShares, attachRouteSignals } from "./scoring.mjs";
 
 const PROVIDER = "route-tuner";
@@ -78,7 +79,7 @@ const DEFAULTS = {
   expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
-  contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
+  contexts: { ...contextPolicy(), writeBack: true, forgetDays: 60 },
   manage: { groups: {}, aliases: {}, patterns: {} },
   skipProviders: [],
   onlyGroups: [],
@@ -126,8 +127,14 @@ async function writeJsonAtomic(path, value, mode = 0o600) {
   await rename(tmp, path);
 }
 
+function normalizedHalfLife(hours) {
+  const value = Number(hours);
+  return Number.isFinite(value) && value > 0 ? Math.max(1, value) : DEFAULTS.halfLifeHours;
+}
+
 function withDefaults(cfg) {
   const merged = { ...DEFAULTS, ...(cfg ?? {}) };
+  merged.halfLifeHours = normalizedHalfLife(merged.halfLifeHours);
   merged.exponents = {
     quality: clamp(finite(cfg?.exponents?.quality, DEFAULTS.exponents.quality), 0, 4),
     balance: clamp(finite(cfg?.exponents?.balance, DEFAULTS.exponents.balance), 0, 2),
@@ -530,7 +537,8 @@ function readUsageRows(text, windowHours) {
 
 // 时间衰减：越近的调用越算数（半衰期默认 24h）。
 // n/ok 是衰减后的权重和，calls/okCount 是整数计数（判"零成功"用）。
-function usageStats(rows, index, halfLifeHours = 6) {
+function usageStats(rows, index, halfLifeHours) {
+  const decayHours = normalizedHalfLife(halfLifeHours);
   const stats = new Map();
   const now = Date.now();
   const positive = (x) => typeof x === "number" && Number.isFinite(x) && x > 0 ? x : null;
@@ -545,7 +553,7 @@ function usageStats(rows, index, halfLifeHours = 6) {
     if (!s) { s = { n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [], failures: 0, successStreak: 0, lastFailureAt: 0 }; stats.set(key, s); }
     const at = Date.parse(r.t);
     const ageH = Number.isFinite(at) ? Math.max(0, (now - at) / 3600000) : 0;
-    const w = Math.pow(0.5, ageH / Math.max(1, halfLifeHours));
+    const w = Math.pow(0.5, ageH / decayHours);
     s.n += w;
     s.calls++;
     if (Number(r.status) !== 200) {
@@ -824,96 +832,60 @@ async function loadExpiring(paths, cfg) {
 // ---------------------------------------------------------------------------
 // 上下文极限：从 400 学每站真实上限，发送前压 max_tokens
 // ---------------------------------------------------------------------------
-// 拒绝报文里的 window 就是站点对该模型的真实上限——插件学它，不用手配 contexts。
-// 正则与 magpie gateway 的 tooLongRe / windowAndPrompt 同源（gateway.go:7309）。
-const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
-
-// 从拒绝报文解析窗口（该模型上限）与提示词规模（报文给了才有）。
-function parseContextRefusal(msg) {
-  const text = String(msg ?? "");
-  if (!text || !CONTEXT_REFUSAL_RE.test(text)) return null;
-  // k/m 后缀："270k" → 270000、"1.5m" → 1500000（jarvisai 的 "270k tokens" 曾学成 270）
-  const num = (s, suffix) => {
-    let n = Number(String(s ?? "").replace(/,/g, ""));
-    if (!Number.isFinite(n)) return 0;
-    if (/k/i.test(suffix ?? "")) n *= 1000;
-    else if (/m/i.test(suffix ?? "")) n *= 1_000_000;
-    return Math.round(n);
-  };
-  // Anthropic："input length and max_tokens exceed context limit: 197202 + 21333 > 200000"
-  const anthro = text.match(/input length and .{0,3}max_tokens.{0,3} exceed context limit:\s*(\d+)\s*\+\s*\d+\s*>\s*(\d+)/i);
-  if (anthro) return { window: num(anthro[2]), prompt: num(anthro[1]) };
-  let window = 0;
-  const w = text.match(/maximum context length is[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/maximum (?:allowed )?(?:input |prompt )?(?:length|context|tokens?)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/context (?:window|length)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/prompt is too long:\s*[\d,]+\s*tokens?\s*>\s*(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/(\d+(?:\.\d+)?)\s*(?:tokens)?\s*maximum/i);
-  if (w) window = num(w[1], w[2]);
-  let prompt = null;
-  const p = text.match(/(?:your prompt contains at least|prompt token count of)\s*([\d,]+)/i)
-    || text.match(/prompt is too long:\s*([\d,]+)/i)
-    || text.match(/\((\d+) in the messages,/i);
-  if (p) prompt = Number(String(p[1]).replace(/,/g, ""));
-  return window > 0 ? { window, prompt } : null;
-}
-
-function isContextRefusal(msg) { return CONTEXT_REFUSAL_RE.test(String(msg ?? "")); }
-
-// onProvider 拿不到 magpie 的精确输入计数。CJK 约 1 token/字、其余约 4 字符/token，
-// 偏高估，再减 marginTokens——宁可多压一点，不放一发放过去再吃 400。
-function estimateInputTokens(body) {
-  let cjk = 0, other = 0;
-  const count = (s) => {
-    if (typeof s !== "string") return;
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
-        || (c >= 0x3000 && c <= 0x303f) || (c >= 0x3040 && c <= 0x30ff) || (c >= 0xac00 && c <= 0xd7af)) cjk++;
-      else other++;
+// Each pass consumes a complete usage window. Request identities stay in memory;
+// they are never written to state or copied into the gateway snapshot.
+function learnContexts(rows, index, state, fullWindow = true) {
+  const observations = new Map();
+  for (const row of rows ?? []) {
+    if (row?.kind || ![400, 413, 422, 429].includes(Number(row?.status))) continue;
+    const parsed = parseContextRefusal(row.err ?? row.error ?? row.message);
+    if (!parsed?.window) continue;
+    const pid = resolvePid(row.observedProvider ?? row.provider, index);
+    const model = row.served ?? row.model;
+    if (!pid || !model || String(model).startsWith("group/") || pid === "__proto__" || model === "__proto__") continue;
+    const key = JSON.stringify([pid, model]);
+    const item = observations.get(key) ?? { pid, model, seen: new Set(), first: Infinity, latest: -Infinity };
+    const time = Date.parse(row.t);
+    const at = Number.isFinite(time) ? time : Date.now();
+    const identity = row.route_id ? `route:${row.route_id}` : row.rid ? `request:${row.rid}` : `time:${row.t ?? at}`;
+    item.seen.add(identity);
+    item.first = Math.min(item.first, at);
+    if (at >= item.latest) {
+      item.latest = at;
+      item.limit = parsed.window;
+      item.prompt = parsed.prompt ?? null;
     }
-  };
-  const msgs = Array.isArray(body?.messages) ? body.messages : [];
-  for (const m of msgs) {
-    const c = m?.content;
-    if (typeof c === "string") count(c);
-    else if (Array.isArray(c)) for (const part of c) {
-      if (typeof part === "string") count(part);
-      else if (part && typeof part === "object") { count(part.text); if (part.type === "image" || part.type === "image_url") other += 4800; }
-    }
-    other += 16; // 每消息开销
+    observations.set(key, item);
   }
-  count(typeof body?.system === "string" ? body.system : "");
-  if (Array.isArray(body?.system)) for (const s of body.system) count(s?.text);
-  if (body?.input !== undefined) other += JSON.stringify(body.input).length;
-  return Math.ceil(cjk + other / 4);
+  if (fullWindow) {
+    for (const models of Object.values(state.contexts ?? {})) {
+      for (const info of Object.values(models ?? {})) if (info) info.samples = 0;
+    }
+  }
+  let changed = 0;
+  for (const { pid, model, seen, first, latest, limit, prompt } of observations.values()) {
+    state.contexts ??= {};
+    if (!Object.hasOwn(state.contexts, pid)) state.contexts[pid] = {};
+    const models = state.contexts[pid];
+    const cur = Object.hasOwn(models, model) ? models[model] : {};
+    // Old snapshots used the scan time. Rebase once on actual event time;
+    // a truncated or out-of-order replay must not resurrect an older limit.
+    if (cur.windowed && cur.updatedAt > latest) {
+      cur.samples = seen.size;
+      continue;
+    }
+    if (cur.limit !== limit || cur.updatedAt !== latest) changed++;
+    models[model] = {
+      ...cur, limit, prompt, windowed: true, samples: seen.size,
+      firstAt: Math.min(cur.firstAt ?? first, first), updatedAt: latest,
+    };
+    if (cur.limit !== limit) delete models[model].writeFailed;
+  }
+  return changed;
 }
 
-// 学一行用量：400/413/422 + 拒绝报文可解析 → 记下该站该模型的上限。
 function learnContextRow(row, index, state) {
-  const status = Number(row?.status);
-  if (status !== 400 && status !== 413 && status !== 422) return false;
-  const parsed = parseContextRefusal(row?.err ?? row?.error ?? row?.message ?? "");
-  if (!parsed?.window) return false;
-  const pid = resolvePid(row?.observedProvider ?? row?.provider, index);
-  const model = row?.served ?? row?.model;
-  if (!pid || !model || String(model).startsWith("group/")) return false;
-  state.contexts ??= {};
-  state.contexts[pid] ??= {};
-  const cur = state.contexts[pid][model] ?? {};
-  const now = Date.now();
-  state.contexts[pid][model] = {
-    limit: parsed.window, prompt: parsed.prompt ?? null,
-    samples: (cur.samples ?? 0) + 1, firstAt: cur.firstAt ?? now, updatedAt: now,
-    written: cur.written ?? null,
-  };
-  return true;
-}
-
-function learnContexts(rows, index, state) {
-  let n = 0;
-  for (const r of rows ?? []) if (learnContextRow(r, index, state)) n++;
-  return n;
+  return learnContexts([row], index, state, false) > 0;
 }
 
 // 发送前压顶：onProvider 已知目标 provider，估输入，max_tokens + 输入超过学到的
@@ -925,21 +897,7 @@ function enforceContextBody(body, providerId, model, state, cfg) {
   if (!limits) return body;
   const key = limits[model] !== undefined ? model : (String(model).includes("/") ? String(model).split("/").pop() : null);
   const info = key ? limits[key] : null;
-  const limit = info?.limit;
-  if (!(limit > 0)) return body;
-  const c = cfg?.contexts ?? {};
-  const margin = Number.isFinite(Number(c.marginTokens)) ? Number(c.marginTokens) : 2048;
-  const floor = Number.isFinite(Number(c.minReplyTokens)) ? Number(c.minReplyTokens) : 1024;
-  const input = estimateInputTokens(body);
-  const room = Math.floor(limit - input - margin);
-  if (room < floor) return body; // 输入自己就吃满窗口，压了也没意义
-  let changed = false;
-  const out = { ...body };
-  for (const field of ["max_tokens", "max_completion_tokens"]) {
-    const asked = Number(out[field]);
-    if (Number.isFinite(asked) && asked > room) { out[field] = Math.max(floor, room); changed = true; }
-  }
-  return changed ? out : body;
+  return clampContext(body, info?.limit, cfg?.contexts)?.out ?? body;
 }
 
 // 回写：学到的上限 → magpie model context <pid>/<model> <n>。只在变化时写，
@@ -1302,6 +1260,45 @@ function resolveExpiringProviders(expiring, index) {
   return expiring;
 }
 
+// Never rewrite models from a partial list: order is a whole-group operation.
+async function prioritizeGroup(g, hard, cfg, state, report) {
+  const id = g.cliId;
+  let phase = "order-read";
+  try {
+    const live = parseGroupLive(await runMagpie(["group", id], 30000));
+    if (!live.routing || live.routing === "manual" || live.patterns.length
+      || !g.members.every(m => live.members.includes(m))) {
+      throw new Error("group changed or incomplete");
+    }
+    const pinned = m => hard.includes(m.split("/")[0]);
+    const ordered = [...live.members.filter(pinned), ...live.members.filter(m => !pinned(m))];
+    const stays = cfg.staysGroups?.[id] ?? cfg.stays;
+    const matches = group => group.routing === "order" && group.stays === stays
+      && group.members.length === ordered.length && ordered.every((m, i) => group.members[i] === m);
+    if (matches(live)) {
+      report.unchanged++;
+      return;
+    }
+    if (!cfg.dryRun) {
+      // A failing CLI or readback may follow a successful save. Retain recovery
+      // metadata without claiming a verified override in the report.
+      state.overrides[id] ??= {
+        prevRouting: live.routing, prevWeights: state.applied[id]?.weights ?? {}, at: new Date().toISOString(),
+      };
+      phase = "order-write";
+      await applyGroup(id, "order", null, ordered, stays);
+      phase = "order-readback";
+      const saved = parseGroupLive(await runMagpie(["group", id], 30000));
+      if (!matches(saved)) throw new Error("group order readback mismatch");
+    }
+    report.overridden++;
+    log(`${cfg.dryRun ? "[dry-run] " : ""}${id}: 临期保障 → order，置顶 ${hard.join(",")}`);
+  } catch (err) {
+    report.failures.push({ group: id, phase });
+    log(`${id}: ${phase} 失败 ${err?.message ?? err}`);
+  }
+}
+
 async function runOnce(paths, state) {
   const raw = await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
@@ -1335,7 +1332,7 @@ async function runOnce(paths, state) {
   } catch { /* routing trace may be disabled or unavailable */ }
   const weightedRefs = new Set(groups.map((g) => g.cliId));
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
-  const usage = usageStats(signals, index, cfg.halfLifeHours ?? 6);
+  const usage = usageStats(signals, index, cfg.halfLifeHours);
   const balances = await loadBalances(paths, cfg, index);
   const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
@@ -1359,26 +1356,31 @@ async function runOnce(paths, state) {
   const only = new Set(cfg.onlyGroups ?? []);
   const skip = new Set(cfg.skipProviders ?? []);
 
-  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0 };
+  const skipReasons = { empty: 0, manual: 0, outsideScope: 0, excludedProvider: 0, single: 0, incomplete: 0 };
+  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0, skipReasons, failures: [] };
+  const recordSkip = reason => { skipReasons[reason]++; report.skipped++; };
   const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
   const retryMinutes = Number(cfg.addRetryCooldownMinutes);
   const addRetryMs = (Number.isFinite(retryMinutes) && retryMinutes >= 0 ? retryMinutes : 30) * 60_000;
+  if (cfg.pruneStale === false) workingState.staleWatch = {};
+  if (cfg.addMissing === false) workingState.addWatch = {};
   const needServed = cfg.pruneStale !== false || cfg.addMissing !== false;
   const servedModels = needServed ? await loadServedModels(paths) : null;
   if (needServed && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员、不补新暴露成员");
   for (const g of groups) {
-    if (!g.members.length) { report.skipped++; continue; }
-    if (g.routing === "manual") { report.skipped++; continue; }
-    if (only.size && !only.has(g.cliId)) { report.skipped++; continue; }
-    if (g.members.every((m) => skip.has(m.split("/")[0]))) { report.skipped++; continue; }
+    if (!g.members.length) { recordSkip("empty"); continue; }
+    if (g.routing === "manual") { recordSkip("manual"); continue; }
+    if (only.size && !only.has(g.cliId)) { recordSkip("outsideScope"); continue; }
+    if (g.members.every((m) => skip.has(m.split("/")[0]))) { recordSkip("excludedProvider"); continue; }
     const isPatternGroup = (g.patterns?.length ?? 0) > 0;
 
     // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
     // 由 magpie 每次读组时按当前服务目录实时算出，只摘「显式命名且不被 pattern 覆盖」的）。
-    if (servedModels?.size && g.cliId.startsWith("auto/")) {
+    if (cfg.pruneStale !== false && servedModels?.size && g.cliId.startsWith("auto/")) {
       workingState.staleWatch ??= {};
       const now = Date.now();
       const found = staleMembers(g, servedModels, now, listMaxAgeMs)
+        .filter((s) => !skip.has(s.pid))
         .filter((s) => !isPatternGroup || !g.patterns.some((p) => patternMatches(p, s.member)));
       const { prune, watch } = stalePruneDecision(workingState.staleWatch[g.cliId], found, now);
       if (watch.members.length) workingState.staleWatch[g.cliId] = watch;
@@ -1457,7 +1459,7 @@ async function runOnce(paths, state) {
 
     if (g.members.length < 2) {
       delete workingState.shrinkWatch?.[g.cliId];
-      report.skipped++;
+      recordSkip("single");
       continue;
     }
 
@@ -1470,7 +1472,7 @@ async function runOnce(paths, state) {
     else delete workingState.shrinkWatch[g.cliId];
     if (guard.skip) {
       log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
-      report.skipped++;
+      recordSkip("incomplete");
       continue;
     }
 
@@ -1484,38 +1486,7 @@ async function runOnce(paths, state) {
       : [];
 
     if (hard.length) {
-      // `groups` leaves out members a provider does not expose, but
-      // `group set models=…` rewrites the whole member list. Order the
-      // daemon's full list so a pinned provider cannot drop the others.
-      let all = g.members;
-      if (!cfg.dryRun) {
-        try { const live = parseGroupLive(await runMagpie(["group", g.cliId], 30000)); if (live.members.length) all = live.members; } catch { /* fall back to the visible list */ }
-      }
-      const ordered = [
-        ...all.filter((m) => hard.includes(m.split("/")[0])),
-        ...all.filter((m) => !hard.includes(m.split("/")[0])),
-      ];
-      workingState.overrides[g.cliId] ??= {
-        prevRouting: g.routing,
-        prevWeights: workingState.applied[g.cliId]?.weights ?? {},
-        at: new Date().toISOString(),
-      };
-      const expectedStays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
-      const changed = g.routing !== "order" || g.stays !== expectedStays || ordered.join(",") !== g.members.join(",");
-      if (changed) {
-        if (cfg.dryRun) log(`[dry-run] ${g.cliId} order 置顶 ${hard.join(",")}`);
-        else {
-          await applyGroup(g.cliId, "order", null, ordered, expectedStays);
-          const saved = parseGroupLive(await runMagpie(["group", g.cliId], 30000));
-          if (saved.routing !== "order" || saved.stays !== expectedStays
-            || ordered.length > saved.members.length
-            || ordered.some((member, i) => saved.members[i] !== member)) {
-            throw new Error("group order readback mismatch");
-          }
-        }
-        report.overridden++;
-        log(`${g.cliId}: 临期保障 → order，置顶 ${hard.join(",")}`);
-      } else report.unchanged++;
+      await prioritizeGroup(g, hard, cfg, workingState, report);
       continue;
     }
 
@@ -1544,12 +1515,7 @@ async function runOnce(paths, state) {
     };
     const weights = {};
     for (const r of rows) if (!skip.has(r.pid)) weights[r.member] = r.weight;
-    if (rows.some(r => skip.has(r.pid))) { report.skipped++; continue; }
-
-    if (workingState.overrides[g.cliId]) {
-      delete workingState.overrides[g.cliId];
-      log(`${g.cliId}: 临期结束，恢复 weight`);
-    }
+    if (rows.some(r => skip.has(r.pid))) { recordSkip("excludedProvider"); continue; }
 
     let live = null;
     try { live = parseGroupLive(await runMagpie(["group", g.cliId], 30000)); } catch { /* apply below if unavailable */ }
@@ -1560,6 +1526,7 @@ async function runOnce(paths, state) {
       && live && live.routing === "weight" && live.stays === stays
       && sameWeights(explicitWeights(live.weights), explicitWeights(prev.weights), 0, cfg.minWeight)
       && sameWeights(explicitWeights(prev.weights), explicitWeights(weights), cfg.hysteresis, cfg.minWeight)) {
+      delete workingState.overrides[g.cliId];
       report.unchanged++;
       continue;
     }
@@ -1569,34 +1536,25 @@ async function runOnce(paths, state) {
       report.tuned++;
       continue;
     }
+    let phase = "weight-write";
     try {
       await applyGroup(g.cliId, "weight", weights, null, stays);
-      // 落盘是异步的：写完立刻读 providers.json 读到的是旧数据，会误判 mismatch、
-      // 记不上 applied、下一轮全量重写（写竞争的主要来源）。回读以 CLI 的 daemon
-      // 内存态为准：解析 magpie group <id> 输出里各成员的 weight。
-      try {
-        const out = await runMagpie(["group", g.cliId], 30000);
-        const saved = parseGroupLive(out);
-        // Magpie omits the default weight=1 from its human output, and
-        // `group <id>` lists members `groups` leaves out (a model a provider
-        // does not expose: "not served: not exposed … skipped"). Require every
-        // member we wrote to be present and exact; allow the daemon to list more.
-        const expected = Object.fromEntries(Object.entries(weights).filter(([, weight]) => Number(weight) !== 1));
-        const expectedMembers = [...g.members].sort();
-        const savedMembers = [...saved.members].sort();
-        if (saved.routing !== "weight" || saved.stays !== stays
-          || !expectedMembers.every((member) => savedMembers.includes(member))
-          || Object.entries(expected).some(([member, weight]) => saved.weights[member] !== weight)) {
-          throw new Error("group readback mismatch");
-        }
-      } catch (e) {
-        throw e;
+      phase = "weight-readback";
+      // Read the daemon, not the asynchronously written providers.json. The
+      // CLI omits weight 1 and may list extra members hidden by `groups`.
+      const saved = parseGroupLive(await runMagpie(["group", g.cliId], 30000));
+      if (saved.routing !== "weight" || saved.stays !== stays
+        || !g.members.every(member => saved.members.includes(member))
+        || Object.entries(weights).some(([member, w]) => (saved.weights[member] ?? 1) !== w)) {
+        throw new Error("group readback mismatch");
       }
+      delete workingState.overrides[g.cliId];
       workingState.applied[g.cliId] = { routing: "weight", weights, stays, at: new Date().toISOString() };
       report.tuned++;
       log(`${g.cliId}: weight ${rows.map((r) => `${r.member.split("/")[0]}=${r.weight}`).join(" ")}`);
     } catch (e) {
-      log(`${g.cliId}: 应用失败 ${e.message}`);
+      report.failures.push({ group: g.cliId, phase });
+      log(`${g.cliId}: 应用失败 ${phase} ${e.message}`);
     }
     await sleep(20);
   }
@@ -1604,7 +1562,7 @@ async function runOnce(paths, state) {
   workingState.lastRunAt = new Date().toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
-  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}`);
+  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}，调度失败 ${report.failures.length}`);
   return report;
 }
 

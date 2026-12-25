@@ -41,6 +41,44 @@ test('parseContextRefusal: k/m 后缀（jarvisai 270k → 270000）', () => {
   assert.equal(m.window, 1000000);
 });
 
+test('parseContextRefusal: Pirten 当前会话接近 250K 上限', () => {
+  const msg = 'Pirten开发者计划: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率）';
+  assert.deepEqual(parseContextRefusal(msg), { window: 250000, prompt: null });
+});
+
+test('parseContextRefusal: Pirten 100 轮是会话限制，不是上下文窗口', () => {
+  const msg = 'Pirten开发者计划: 当前会话已达 100 轮上限，请新开会话继续（前面已完成对话不受影响）';
+  assert.equal(parseContextRefusal(msg), null);
+  assert.equal(isContextRefusal(msg), false);
+});
+
+test('parseContextRefusal: Pirten 已达到和千分位格式', () => {
+  assert.deepEqual(parseContextRefusal('当前会话上下文已达到 250,000 上限'), { window: 250000, prompt: null });
+});
+
+test('parseContextRefusal: token rate limit 不污染模型窗口', () => {
+  const msg = 'Too many input tokens; 10000 tokens maximum per minute. Retry after 30 seconds.';
+  assert.equal(parseContextRefusal(msg), null);
+  assert.equal(isContextRefusal(msg), false);
+});
+
+test('parseContextRefusal: reviewer edge cases stay safely negative', () => {
+  assert.equal(parseContextRefusal('429 Too many input tokens 10000 tokens maximum per-minute. Retry-After: 30'), null);
+  assert.equal(parseContextRefusal('prompt too long; exceeded max context length by 100 tokens'), null);
+  assert.equal(parseContextRefusal('当前会话上下文已达到 100 轮上限，请新开会话继续'), null);
+});
+
+test('parseContextRefusal: generic messages accept thousands separators', () => {
+  for (const msg of [
+    'This model\'s maximum context length is 250,000 tokens.',
+    'context window limit is 250,000 tokens',
+    'This prompt is too long: 150,000 tokens > 131,072 maximum',
+    'maximum prompt length is 250,000',
+  ]) {
+    assert.equal(parseContextRefusal(msg)?.window, msg.includes('131,072') ? 131072 : 250000, msg);
+  }
+});
+
 test('parseContextRefusal: 非上下文错误 → null', () => {
   assert.equal(parseContextRefusal('Some random 400: bad request'), null);
   assert.equal(parseContextRefusal(''), null);
@@ -53,6 +91,36 @@ test('estimateInputTokens: CJK 与英文', () => {
   assert.ok(cjk >= 6 && cjk <= 20, `cjk got ${cjk}`);
   const en = estimateInputTokens({ messages: [{ role: 'user', content: 'x'.repeat(400) }] });
   assert.ok(en >= 95 && en <= 115, `en got ${en}`);
+});
+
+test('learnContextRow: Pirten 250K 会话上下文回写为模型窗口', () => {
+  const state = {};
+  const row = {
+    provider: 'pirten', model: 'gpt-plan', status: 400,
+    err: 'Pirten开发者计划: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续',
+  };
+  assert.equal(learnContextRow(row, IDX, state), true);
+  assert.equal(state.contexts.pirten['gpt-plan'].limit, 250000);
+});
+
+test('learnContextRow: 429 上下文错误也学习窗口', () => {
+  const state = {};
+  const row = {
+    provider: 'pirten', model: 'gpt-plan', status: 429,
+    err: 'Pirten开发者计划: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续',
+  };
+  assert.equal(learnContextRow(row, IDX, state), true);
+  assert.equal(state.contexts.pirten['gpt-plan'].limit, 250000);
+});
+
+test('learnContextRow: Pirten 100 轮不当作模型上下文窗口', () => {
+  const state = {};
+  const row = {
+    provider: 'pirten', model: 'gpt-plan', status: 400,
+    err: 'Pirten开发者计划: 当前会话已达 100 轮上限，请新开会话继续',
+  };
+  assert.equal(learnContextRow(row, IDX, state), false);
+  assert.equal(state.contexts, undefined);
 });
 
 test('learnContextRow: 400 上下文错误学到上限', () => {
@@ -146,4 +214,21 @@ test('writeContextsBack: 写失败记冷却，同一 limit 下一轮不重复打
     if (prevBin === undefined) delete process.env.MAGPIE_BIN;
     else process.env.MAGPIE_BIN = prevBin;
   }
+});
+
+test('usage without route ids falls back to rid or full timestamps, never to rescan time', () => {
+  const row = { provider: 'igrok', model: 'm', status: 400, err: USER_ERR };
+  const earlier = '2026-01-01T00:00:00.100200300Z';
+  const latest = '2026-01-01T00:01:00.100200300Z';
+  const rows = [{ ...row, t: latest, rid: 'r' }, { ...row, t: earlier, rid: 'r' },
+    { ...row, t: earlier }, { ...row, t: earlier }, { ...row, t: earlier.replace('300Z', '301Z') }];
+  const state = {};
+  assert.equal(learnContexts(rows, IDX, state), 1);
+  assert.equal(state.contexts.igrok.m.samples, 3);
+  const saved = JSON.stringify(state);
+  assert.equal(learnContexts(rows, IDX, state), 0);
+  assert.equal(JSON.stringify(state), saved);
+  learnContexts([{ ...row, t: earlier, err: 'maximum context length is 8192 tokens' }], IDX, state);
+  assert.equal(state.contexts.igrok.m.limit, 524288);
+  assert.equal(state.contexts.igrok.m.updatedAt, Date.parse(latest));
 });

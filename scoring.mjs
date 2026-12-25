@@ -228,15 +228,14 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     }
     // Low balance is a ceiling, never a promotion: a failed/untested member
     // keeps its probe weight while a healthy member is capped at minWeight.
-    if (r.lowBalance && r.weight > cfg.minWeight) r.weight=clamp(Math.round(cfg.minWeight),1,1000);
-    // 临时额度见底同理是封顶：有临时额度的站快用完了就不值得再往它调。
-    if (depletedTemp?.has(r.pid) && r.weight > cfg.minWeight) r.weight=clamp(Math.round(cfg.minWeight),1,1000);
+    r.quotaCapped = r.lowBalance || Boolean(depletedTemp?.has(r.pid));
+    if (r.quotaCapped) r.weight = Math.min(r.weight, Math.round(cfg.minWeight));
     r.baseWeight = r.weight;
   }
   // Only independent, attributed initial selections can drive feedback. Count
   // only healthy members so resting probes do not inflate the denominator.
   const fb = cfg.feedback ?? {};
-  const feedbackPool = healthy.filter(r => !r.lowBalance);
+  const feedbackPool = healthy.filter(r => !r.quotaCapped);
   const feedbackTotal = feedbackPool.reduce((n,r)=>n+(shares?.counts?.get(r.member)??0),0);
   if (fb.enabled !== false && shares?.eligible && feedbackTotal >= (fb.minSamples??25) && feedbackPool.length > 1) {
     const totalW = feedbackPool.reduce((n,r)=>n+r.weight,0);
@@ -252,8 +251,11 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
   }
   // Reassert the evidence ceiling after feedback; correction is never allowed
   // to convert one lucky success into a fully warmed member.
-  for (const r of rows) if (r.okCount > 0 && r.okCount < warmupSuccesses) {
-    r.weight = Math.min(r.weight, Math.round(cfg.minWeight * warmupMaxRatio));
+  for (const r of rows) {
+    if (r.quotaCapped) r.weight = Math.min(r.weight, r.baseWeight);
+    if (r.okCount > 0 && r.okCount < warmupSuccesses) {
+      r.weight = Math.min(r.weight, Math.round(cfg.minWeight * warmupMaxRatio));
+    }
   }
   return rows;
 }

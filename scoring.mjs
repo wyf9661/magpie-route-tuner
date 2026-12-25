@@ -92,8 +92,7 @@ export function attachRouteSignals(rows, traces, index = { ids: new Set(), alias
   });
 }
 
-export function scoreGroup(group, {usage, balances, credits, rates, expiring, cfg, shares}) {
-  const now = Date.now();
+export function scoreGroup(group, {usage, balances, credits, rates, expiring, cfg, shares, now = Date.now()}) {
   const minSamples = cfg.metrics?.minSamples ?? 5;
   const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,streakWindowMinutes:60,recoverySuccesses:3,...cfg.health};
   const recoverySuccesses = Math.max(1, Math.floor(Number(health.recoverySuccesses ?? 3)));

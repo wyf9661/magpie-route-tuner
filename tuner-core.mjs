@@ -45,7 +45,6 @@ const isPatternText = (s) => /^(?:re:|free:)/i.test(String(s)) || String(s).incl
 const RATE_CACHE_MS = 60 * 60 * 1000;
 
 const log = (...a) => console.log("[route-tuner]", ...a);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 const finite = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
@@ -163,10 +162,12 @@ function withDefaults(cfg) {
 // ---------------------------------------------------------------------------
 function runMagpie(args, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
-    execFile(process.env.MAGPIE_BIN || MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(process.env.MAGPIE_BIN || MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        const detail = String(stderr || err.message || "").trim().split("\n")[0].slice(0, 200);
-        reject(new Error(`magpie ${args.slice(0, 2).join(" ")} 失败: ${detail}`));
+        // A child can echo arguments, URLs or credentials on stderr. Report
+        // exit metadata only, never relay arbitrary host output.
+        const code = typeof err.code === "number" ? `exit ${err.code}` : (err.killed ? "timeout" : "spawn error");
+        reject(new Error(`magpie ${args[0]}: ${code}`));
         return;
       }
       resolve(String(stdout ?? ""));
@@ -247,6 +248,7 @@ function parseGroupLive(text) {
   const weights = {};
   const members = [];
   const matched = [];
+  const unavailable = new Set();
   const patterns = [];
   let inPatterns = false;
   for (const line of String(text ?? "").split("\n")) {
@@ -270,11 +272,12 @@ function parseGroupLive(text) {
       const id = member[1].trim();
       members.push(id);
       if (/ · by pattern\s*$/i.test(line)) matched.push(id);
+      if (/\bnot served\b|now, skipped/i.test(line.split(/\s{2,}/).at(-1))) unavailable.add(id);
       const weight = line.match(/\bweight\s+(\d+)\b/i);
       if (weight) weights[id] = Number(weight[1]);
     }
   }
-  return { routing, stays, weights, members, matched, namedMembers: members.filter((m) => !matched.includes(m)), patterns };
+  return { routing, stays, weights, members, matched, unavailable, namedMembers: members.filter((m) => !matched.includes(m)), patterns };
 }
 
 const sameWeights = (a, b, tol = 0, floor = 0) => {
@@ -288,9 +291,6 @@ const sameWeights = (a, b, tol = 0, floor = 0) => {
     return Math.abs(x - y) <= tol;
   });
 };
-const explicitWeights = (weights) => Object.fromEntries(
-  Object.entries(weights ?? {}).filter(([, value]) => Number(value) !== 1),
-);
 
 // A plugin host restart can briefly hide the providers a plugin signs in to.
 // `magpie group set` then persists the shorter member list it read (members
@@ -940,18 +940,121 @@ async function writeContextsBack(state, cfg, log) {
 // ---------------------------------------------------------------------------
 // 应用
 // ---------------------------------------------------------------------------
-async function applyGroup(cliId, routing, weights, members, stays) {
+function applyGroup(cliId, routing, weights, stays) {
   const args = ["group", "set", cliId, `routing=${routing}`];
   if (stays) args.push(`stays=${stays}`);
-  if (routing === "order" && members?.length) args.push(`models=${members.join(",")}`);
   if (weights && Object.keys(weights).length) {
     args.push(`weight=${Object.entries(weights).map(([m, w]) => `${m}=${w}`).join(",")}`);
   }
-  await runMagpie(args, 30000);
+  return runMagpie(args, 30000);
 }
 
-async function dropGroupMembers(cliId, members) {
-  await runMagpie(["group", "set", cliId, `models-=${members.join(",")}`], 30000);
+const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const validGroupLive = live => GROUP_ROUTINGS.has(live.routing) && Boolean(live.stays)
+  && live.members.every(m => MEMBER_RE.test(m)) && new Set(live.members).size === live.members.length;
+const readGroup = async id => parseGroupLive(await runMagpie(["group", id], 30000));
+
+function agreesWithCensus(group, live) {
+  return validGroupLive(live) && live.routing !== "manual"
+    && group.routing === live.routing && group.stays === live.stays
+    && sameList(group.members, live.members) && sameList(group.patterns, live.patterns)
+    && group.members.every(member => group.unavailable.has(member) === live.unavailable.has(member));
+}
+
+function unchangedAfterWrite(before, after, members, routing = before.routing, stays = before.stays) {
+  return validGroupLive(after) && after.routing === routing && after.stays === stays
+    && sameList(after.namedMembers, members) && sameList(after.patterns, before.patterns)
+    && sameList(after.matched, before.matched)
+    && members.filter(m => before.members.includes(m)).every(m => before.unavailable.has(m) === after.unavailable.has(m));
+}
+
+function groupIntent(g, weights, stays, hard = []) {
+  if (hard.length) {
+    const pinned = m => hard.includes(m.split("/")[0]);
+    return { routing: "order", members: [...g.members.filter(pinned), ...g.members.filter(m => !pinned(m))], stays };
+  }
+  return { routing: "weight", members: g.members, weights, stays };
+}
+
+async function applyGroupIntent(g, intent, cfg, state, report, now) {
+  const id = g.cliId;
+  const { routing, members, stays, weights } = intent;
+  let phase = `${routing}-read`;
+  try {
+    const live = await readGroup(id);
+    phase = `${routing}-conflict`;
+    if (!agreesWithCensus(g, live)) throw new Error("live routing, stays, members or patterns differ from census");
+    if (routing === "order") {
+      if (!sameList(members, live.members)) {
+        phase = "order-precondition";
+        throw new Error("host cannot conditionally replace group membership");
+      }
+      if (live.routing === routing && live.stays === stays) { report.unchanged++; return; }
+    }
+    const prev = state.applied[id];
+    const matchingWeights = (candidate, tol) => Object.entries(candidate ?? {}).every(([m, w]) => {
+      const got = live.weights[m] ?? 1;
+      return Math.min(got, w) < cfg.minWeight ? got === w : Math.abs(got - w) <= tol;
+    });
+    if (prev?.routing === "weight" && live.routing === "weight" && !matchingWeights(prev.weights, 0)) {
+      throw new Error("live weights differ from the last verified write");
+    }
+    if (routing === "weight" && live.routing === routing && live.stays === stays && matchingWeights(weights, 0)) {
+      report.unchanged++;
+      delete state.overrides[id];
+      return;
+    }
+    if (routing === "weight" && prev?.routing === routing && prev.stays === stays
+      && live.routing === routing && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
+      report.unchanged++;
+      delete state.overrides[id];
+      return;
+    }
+    if (!cfg.dryRun) {
+      if (routing === "order") state.overrides[id] ??= { prevRouting: live.routing, prevWeights: prev?.weights ?? {}, at: new Date(now).toISOString() };
+      phase = `${routing}-write`;
+      await applyGroup(id, routing, weights, stays);
+      phase = `${routing}-readback`;
+      const saved = await readGroup(id);
+      if (!unchangedAfterWrite(live, saved, live.namedMembers, routing, stays)
+        || Object.entries(weights ?? {}).some(([m, w]) => (saved.weights[m] ?? 1) !== w)) {
+        throw new Error("live routing, stays, members, patterns or weights differ from intent");
+      }
+      if (routing === "weight") {
+        delete state.overrides[id];
+        state.applied[id] = { routing, stays, weights, at: new Date(now).toISOString() };
+      }
+    }
+    report[routing === "weight" ? "tuned" : "overridden"]++;
+    log(`${cfg.dryRun ? "[dry-run] " : ""}${id}: ${routing} ${stays}`);
+  } catch (err) {
+    report.failures.push({ group: id, phase });
+    log(`${id}: ${phase}: ${err.message}`);
+  }
+}
+
+async function changeMembers(g, values, adding, report) {
+  const id = g.cliId, op = adding ? "add" : "prune";
+  let phase = `${op}-read`;
+  try {
+    const before = await readGroup(id);
+    phase = `${op}-conflict`;
+    if (!agreesWithCensus(g, before)) throw new Error("group changed since census");
+    const expected = adding ? [...before.namedMembers, ...values] : before.namedMembers.filter(m => !values.includes(m));
+    phase = `${op}-write`;
+    await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`]);
+    phase = `${op}-readback`;
+    const saved = await readGroup(id);
+    if (!unchangedAfterWrite(before, saved, expected)
+      || expected.some(m => (before.weights[m] ?? 1) !== (saved.weights[m] ?? 1))) throw new Error("member readback mismatch");
+    g.members = saved.members;
+    g.unavailable = saved.unavailable;
+    return true;
+  } catch (err) {
+    report.failures.push({ group: id, phase });
+    log(`${id}: ${phase}: ${err.message}`);
+    return false;
+  }
 }
 
 // 组要不要动：成员（顺序+内容）、routing、stays 任一不同才动，避免每 5 分钟空写。
@@ -990,51 +1093,75 @@ function patternMatches(pattern, id) {
 
 // 配置驱动 reconcile：把 config.manage 里声明的组/别名/规则对齐到 magpie。
 // 读现状 → diff → 变了才 group add/set / model name，没变不动。跑在 tick 里（Bun 侧有 CLI）。
-async function reconcileManaged(paths, cfg, log) {
+async function reconcileManaged(paths, cfg, log, conflicts = []) {
   const manage = cfg?.manage ?? {};
-  const report = { groups: 0, aliases: 0, patterns: 0 };
+  const report = { groups: 0, aliases: 0, patterns: 0, failures: [] };
+  if (cfg.dryRun) return report;
+  const blocked = new Set(conflicts);
+  const fail = (id, phase, err) => {
+    blocked.add(id);
+    report.failures.push({ group: id, phase });
+    log(`manage: ${id}: ${phase}: ${err.message}`);
+  };
   for (const [id, spec] of Object.entries(manage.groups ?? {})) {
+    if (blocked.has(id)) continue;
     const models = (spec?.models ?? []).filter(Boolean);
     if (!models.length) continue;
-    let cur = { members: [], routing: null, stays: null, patterns: [] };
-    try { cur = parseGroupLive(await runMagpie(["group", id], 30000)); } catch { /* 新组 */ }
-    if (!groupNeedsChange(cur, spec)) continue;
-    const args = ["group"];
-    const isNew = !cur.members?.length && !cur.patterns?.length;
-    if (isNew) args.push("add", spec.note || id, `models=${models.join(",")}`);
-    else args.push("set", id, `models=${models.join(",")}`);
-    if (spec.routing) args.push(`routing=${spec.routing}`);
-    if (spec.stays) args.push(`stays=${spec.stays}`);
-    // `models=` 会清掉组的 pattern 规则：把组上原有的 pattern 在同一命令里加回去
-    // （manage.patterns 自己的规则由后面的循环按 config 增删）。
-    for (const p of cur.patterns ?? []) args.push(`models+=${p}`);
-    try { await runMagpie(args, 30000); report.groups++; log(`manage: 组 ${id} 已${isNew ? "创建" : "更新"}（${models.length} 个成员）`); }
-    catch (e) { log(`manage: 组 ${id} 失败: ${e?.message ?? e}`); }
+    let phase = "managed-read";
+    try {
+      const before = await readGroup(id);
+      if (!validGroupLive(before) || before.routing === "manual") throw new Error("incomplete or manual group");
+      if (!groupNeedsChange(before, spec)) continue;
+      const remove = before.namedMembers.filter(m => !models.includes(m));
+      const add = models.filter(m => !before.namedMembers.includes(m));
+      phase = "managed-precondition";
+      if (!sameList(models, [...before.namedMembers.filter(m => !remove.includes(m)), ...add])
+        || models.some(m => !MEMBER_RE.test(m) || before.matched.includes(m))) {
+        throw new Error("host cannot conditionally replace group membership");
+      }
+      const args = ["group", "set", id];
+      if (add.length) args.push(`models+=${add.join(",")}`);
+      if (remove.length) args.push(`models-=${remove.join(",")}`);
+      if (spec.routing) args.push(`routing=${spec.routing}`);
+      if (spec.stays) args.push(`stays=${spec.stays}`);
+      phase = "managed-write";
+      await runMagpie(args);
+      phase = "managed-readback";
+      const saved = await readGroup(id);
+      if (!unchangedAfterWrite(before, saved, models, spec.routing ?? before.routing, spec.stays ?? before.stays)) throw new Error("managed group readback mismatch");
+      report.groups++;
+    } catch (err) { fail(id, phase, err); }
   }
   for (const [target, alias] of Object.entries(manage.aliases ?? {})) {
-    let curName = null;
-    try { curName = (await runMagpie(["model", "name", target], 20000)).trim(); } catch { /* 读不到当没命名 */ }
-    if (curName === alias) continue;
-    try { await runMagpie(["model", "name", target, alias], 20000); report.aliases++; log(`manage: 别名 ${target} → ${alias}`); }
-    catch (e) { log(`manage: 别名 ${target} 失败: ${e?.message ?? e}`); }
+    try {
+      const curName = (await runMagpie(["model", "name", target], 20000)).trim();
+      if (curName === alias) continue;
+      await runMagpie(["model", "name", target, alias], 20000);
+      if ((await runMagpie(["model", "name", target], 20000)).trim() !== alias) throw new Error("alias readback mismatch");
+      report.aliases++;
+    } catch (err) { fail(target, "alias", err); }
   }
-  // 模型级规则：只增删 pattern，不动命名成员。pattern 匹配到的成员由 magpie
-  // 每次读组时从当前服务目录实时算出，新站点自动继承，上游下线自动离开。
   for (const [id, want] of Object.entries(manage.patterns ?? {})) {
-    const patterns = (Array.isArray(want) ? want : [want]).filter(Boolean);
-    let cur = { patterns: [] };
-    try { cur = parseGroupLive(await runMagpie(["group", id], 30000)); } catch { /* 组不存在 */ }
-    const have = new Set(cur.patterns ?? []);
-    for (const p of have) {
-      if (patterns.includes(p)) continue;
-      try { await runMagpie(["group", "set", id, `models-=${p}`], 30000); report.patterns++; log(`manage: 规则 ${id} 移除 ${p}`); }
-      catch (e) { log(`manage: 规则 ${id} 移除 ${p} 失败: ${e?.message ?? e}`); }
-    }
-    for (const p of patterns) {
-      if (have.has(p)) continue;
-      try { await runMagpie(["group", "set", id, `models+=${p}`], 30000); report.patterns++; log(`manage: 规则 ${id} 添加 ${p}`); }
-      catch (e) { log(`manage: 规则 ${id} 添加 ${p} 失败: ${e?.message ?? e}`); }
-    }
+    if (blocked.has(id)) continue;
+    const patterns = [...new Set((Array.isArray(want) ? want : [want]).filter(Boolean))];
+    let phase = "patterns-read";
+    try {
+      const before = await readGroup(id);
+      if (!validGroupLive(before) || before.routing === "manual") throw new Error("incomplete or manual group");
+      if (patterns.some(p => !isPatternText(p))) throw new Error("invalid pattern declaration");
+      const remove = before.patterns.filter(p => !patterns.includes(p));
+      const add = patterns.filter(p => !before.patterns.includes(p));
+      if (!remove.length && !add.length) continue;
+      phase = "patterns-write";
+      await runMagpie(["group", "set", id, ...add.map(p => `models+=${p}`), ...remove.map(p => `models-=${p}`)]);
+      phase = "patterns-readback";
+      const saved = await readGroup(id);
+      if (!validGroupLive(saved) || saved.routing !== before.routing || saved.stays !== before.stays
+        || !sameList(saved.namedMembers, before.namedMembers) || !sameList([...saved.patterns].sort(), [...patterns].sort())) {
+        throw new Error("pattern readback mismatch");
+      }
+      report.patterns += add.length + remove.length;
+    } catch (err) { fail(id, phase, err); }
   }
   return report;
 }
@@ -1417,25 +1544,36 @@ async function runOnce(paths, state, options = {}) {
   const only = new Set(cfg.onlyGroups ?? []);
   const skip = new Set(cfg.skipProviders ?? []);
 
-  const report = { tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0 };
+  const skipReasons = { empty: 0, manual: 0, outsideScope: 0, excludedProvider: 0, single: 0, incomplete: 0 };
+  const report = { groups: groups.length, tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0, skipReasons, failures: [] };
+  const recordSkip = reason => { skipReasons[reason]++; report.skipped++; };
+  const intents = [];
   const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
   const retryMinutes = Number(cfg.addRetryCooldownMinutes);
   const addRetryMs = (Number.isFinite(retryMinutes) && retryMinutes >= 0 ? retryMinutes : 30) * 60_000;
   const needServed = cfg.pruneStale !== false || cfg.addMissing !== false;
-  const servedModels = needServed ? await loadServedModels(paths) : null;
+  const servedModels = needServed ? await loadServedModels(paths, { now }) : null;
   if (needServed && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员、不补新暴露成员");
+  if (cfg.pruneStale === false) workingState.staleWatch = {};
+  if (cfg.addMissing === false) workingState.addWatch = {};
+  const seenGroups = new Set();
+  const duplicateGroups = new Set();
+  for (const { cliId } of groups) {
+    if (seenGroups.has(cliId)) duplicateGroups.add(cliId);
+    seenGroups.add(cliId);
+  }
   for (const g of groups) {
-    if (!g.members.length) { report.skipped++; continue; }
-    if (g.routing === "manual") { report.skipped++; continue; }
-    if (only.size && !only.has(g.cliId)) { report.skipped++; continue; }
-    if (g.members.every((m) => skip.has(m.split("/")[0]))) { report.skipped++; continue; }
+    if (duplicateGroups.has(g.cliId)) { recordSkip("incomplete"); continue; }
+    if (!g.members.length) { recordSkip("empty"); continue; }
+    if (g.routing === "manual") { recordSkip("manual"); continue; }
+    if (only.size && !only.has(g.cliId)) { recordSkip("outsideScope"); continue; }
+    if (g.members.some((m) => skip.has(m.split("/")[0]))) { recordSkip("excludedProvider"); continue; }
     const isPatternGroup = (g.patterns?.length ?? 0) > 0;
 
     // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
     // 由 magpie 每次读组时按当前服务目录实时算出，只摘「显式命名且不被 pattern 覆盖」的）。
-    if (servedModels?.size && g.cliId.startsWith("auto/")) {
+    if (cfg.pruneStale !== false && servedModels?.size && g.cliId.startsWith("auto/")) {
       workingState.staleWatch ??= {};
-      const now = Date.now();
       const found = staleMembers(g, servedModels, now, listMaxAgeMs)
         .filter((s) => !isPatternGroup || !g.patterns.some((p) => patternMatches(p, s.member)));
       const { prune, watch } = stalePruneDecision(workingState.staleWatch[g.cliId], found, now);
@@ -1447,75 +1585,38 @@ async function runOnce(paths, state, options = {}) {
           // magpie 不允许把组摘空（"a group needs a model in it"），留给用户自己 group rm。
           log(`${g.cliId}: 成员全部已下线（${prune.join(",")}），保留组不动`);
         } else {
-          let dropped = [];
-          if (cfg.dryRun) {
-            log(`[dry-run] ${g.cliId}: 将摘除已下线成员 ${prune.join(",")}`);
-            dropped = prune;
-          } else {
-            // 逐个摘：某个成员若是靠 pattern 在组里，magpie group set models-= 会拒掉它，
-            // 不能因此把整组的其他成员一起连坐。
-            for (const member of prune) {
-              try {
-                await dropGroupMembers(g.cliId, [member]);
-                dropped.push(member);
-              } catch (e) {
-                log(`${g.cliId}: 摘除 ${member} 失败 ${e?.message ?? e}`);
-              }
-            }
-            if (dropped.length) {
-              const appliedWeights = workingState.applied?.[g.cliId]?.weights;
-              if (appliedWeights) for (const m of dropped) delete appliedWeights[m];
-              const w = workingState.staleWatch?.[g.cliId];
-              if (w?.members) w.members = w.members.filter((m) => !dropped.includes(m));
-              if (w && !w.members?.length) delete workingState.staleWatch[g.cliId];
-              report.pruned++;
-              log(`${g.cliId}: 摘除已下线成员 ${dropped.join(",")}（provider 当前模型清单已无此模型）`);
-            }
-          }
-          if (dropped.length) {
-            g.members = g.members.filter((m) => !dropped.includes(m));
-            g.unavailable = new Set([...(g.unavailable ?? [])].filter((m) => !dropped.includes(m)));
-          }
+          if (!cfg.dryRun && !await changeMembers(g, prune, false, report)) continue;
+          if (cfg.dryRun) g.members = remainingAll;
+          const appliedWeights = workingState.applied?.[g.cliId]?.weights;
+          if (appliedWeights) for (const m of prune) delete appliedWeights[m];
+          delete workingState.staleWatch[g.cliId];
+          report.pruned++;
         }
       }
     }
 
-    // 供应商新暴露了本组模型但还不在成员里：连续两轮确认后 models+= 补进来。
-    // 只补自动组；手动组/用户自己的组/pattern 规则组不动。补完失败冷却一段时间再试。
+    // Require two compatible catalog observations before adding members.
     if (cfg.addMissing !== false && servedModels?.size && g.cliId.startsWith("auto/") && !isPatternGroup) {
       workingState.addWatch ??= {};
-      const nowAdded = Date.now();
-      const missing = missingServedMembers(g, servedModels, nowAdded, listMaxAgeMs)
-        .filter((s) => !skip.has(s.pid));
-      const { ready, watch } = watchDecision(workingState.addWatch[g.cliId], missing, nowAdded, 30 * 60_000, addRetryMs);
+      const missing = missingServedMembers(g, servedModels, now, listMaxAgeMs).filter(s => !skip.has(s.pid));
+      const { ready, watch } = watchDecision(workingState.addWatch[g.cliId], missing, now, 30 * 60_000, addRetryMs);
       if (!missing.length) delete workingState.addWatch[g.cliId];
       else if (watch.members.length) workingState.addWatch[g.cliId] = watch;
       else if (!watch.failedAt) delete workingState.addWatch[g.cliId];
       if (ready.length) {
-        if (cfg.dryRun) {
-          log(`[dry-run] ${g.cliId}: 将补入新暴露成员 ${ready.join(",")}`);
-          g.members = [...g.members, ...ready];
-        } else {
-          try {
-            await runMagpie(["group", "set", g.cliId, `models+=${ready.join(",")}`], 30000);
-            g.members = [...g.members, ...ready];
-            const w = workingState.addWatch?.[g.cliId];
-            if (w?.members) w.members = w.members.filter((m) => !ready.includes(m));
-            if (w && !w.members?.length) delete workingState.addWatch[g.cliId];
-            report.added++;
-            log(`${g.cliId}: 补入新暴露成员 ${ready.join(",")}（provider 当前模型清单已暴露此模型）`);
-          } catch (e) {
-            const w = workingState.addWatch?.[g.cliId] ?? {};
-            workingState.addWatch[g.cliId] = { ...w, at: nowAdded, members: missing.map((s) => s.member), failedAt: nowAdded };
-            log(`${g.cliId}: 补入新暴露成员失败 ${e?.message ?? e}（冷却 ${Math.round(addRetryMs / 60000)} 分钟）`);
-          }
+        if (!cfg.dryRun && !await changeMembers(g, ready, true, report)) {
+          workingState.addWatch[g.cliId] = { ...watch, at: now, failedAt: now };
+          continue;
         }
+        if (cfg.dryRun) g.members = [...g.members, ...ready];
+        delete workingState.addWatch[g.cliId];
+        report.added++;
       }
     }
 
     if (g.members.length < 2) {
       delete workingState.shrinkWatch?.[g.cliId];
-      report.skipped++;
+      recordSkip("single");
       continue;
     }
 
@@ -1528,7 +1629,7 @@ async function runOnce(paths, state, options = {}) {
     else delete workingState.shrinkWatch[g.cliId];
     if (guard.skip) {
       log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
-      report.skipped++;
+      recordSkip("incomplete");
       continue;
     }
 
@@ -1536,52 +1637,21 @@ async function runOnce(paths, state, options = {}) {
     // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。
     const hard = cfg.expiring.hardPriority && !isPatternGroup
       ? expiring
-        .filter((e) => e.usd >= cfg.expiring.minUsd && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
+        .filter((e) => e.usd >= cfg.expiring.minUsd && !e.depleted && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
         .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid))
       : [];
 
+    const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
-      // `groups` leaves out members a provider does not expose, but
-      // `group set models=…` rewrites the whole member list. Order the
-      // daemon's full list so a pinned provider cannot drop the others.
-      let all = g.members;
-      if (!cfg.dryRun) {
-        try { const live = parseGroupLive(await runMagpie(["group", g.cliId], 30000)); if (live.members.length) all = live.members; } catch { /* fall back to the visible list */ }
-      }
-      const ordered = [
-        ...all.filter((m) => hard.includes(m.split("/")[0])),
-        ...all.filter((m) => !hard.includes(m.split("/")[0])),
-      ];
-      workingState.overrides[g.cliId] ??= {
-        prevRouting: g.routing,
-        prevWeights: workingState.applied[g.cliId]?.weights ?? {},
-        at: new Date().toISOString(),
-      };
-      const expectedStays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
-      const changed = g.routing !== "order" || g.stays !== expectedStays || ordered.join(",") !== g.members.join(",");
-      if (changed) {
-        if (cfg.dryRun) log(`[dry-run] ${g.cliId} order 置顶 ${hard.join(",")}`);
-        else {
-          await applyGroup(g.cliId, "order", null, ordered, expectedStays);
-          const saved = parseGroupLive(await runMagpie(["group", g.cliId], 30000));
-          if (saved.routing !== "order" || saved.stays !== expectedStays
-            || ordered.length > saved.members.length
-            || ordered.some((member, i) => saved.members[i] !== member)) {
-            throw new Error("group order readback mismatch");
-          }
-        }
-        report.overridden++;
-        log(`${g.cliId}: 临期保障 → order，置顶 ${hard.join(",")}`);
-      } else report.unchanged++;
+      intents.push([g, groupIntent(g, null, stays, hard)]);
       continue;
     }
 
     const shares = actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150);
     // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
     // 长上下文的留 turn（一轮之内不换，省缓存）。
-    const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
-    const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares });
+    const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares, now });
     const pulled = rows.filter((r) => r.feedback && (r.feedback > 1.15 || r.feedback < 0.85))
       .map((r) => `${r.member.split("/")[0]}:${r.feedback.toFixed(2)}`);
     if (pulled.length) log(`${g.cliId}: 闭环校正 ${pulled.join(" ")}（样本 ${shares.total}）`);
@@ -1600,63 +1670,11 @@ async function runOnce(paths, state, options = {}) {
         initialChoices: shares.counts.get(r.member) ?? 0,
       })),
     };
-    const weights = {};
-    for (const r of rows) if (!skip.has(r.pid)) weights[r.member] = r.weight;
-    if (rows.some(r => skip.has(r.pid))) { report.skipped++; continue; }
-
-    if (workingState.overrides[g.cliId]) {
-      delete workingState.overrides[g.cliId];
-      log(`${g.cliId}: 临期结束，恢复 weight`);
-    }
-
-    let live = null;
-    try { live = parseGroupLive(await runMagpie(["group", g.cliId], 30000)); } catch { /* apply below if unavailable */ }
-    const prev = workingState.applied[g.cliId];
-    // 权重抖一两个点不重写，避免每 5 分钟都在动 providers.json
-    if (prev && prev.routing === "weight" && g.routing === "weight"
-      && prev.stays === stays && g.stays === stays
-      && live && live.routing === "weight" && live.stays === stays
-      && sameWeights(explicitWeights(live.weights), explicitWeights(prev.weights), 0, cfg.minWeight)
-      && sameWeights(explicitWeights(prev.weights), explicitWeights(weights), cfg.hysteresis, cfg.minWeight)) {
-      report.unchanged++;
-      continue;
-    }
-
-    if (cfg.dryRun) {
-      log(`[dry-run] ${g.cliId} weight ${rows.map((r) => `${r.member.split("/")[0]}=${r.weight}`).join(" ")}`);
-      report.tuned++;
-      continue;
-    }
-    try {
-      await applyGroup(g.cliId, "weight", weights, null, stays);
-      // 落盘是异步的：写完立刻读 providers.json 读到的是旧数据，会误判 mismatch、
-      // 记不上 applied、下一轮全量重写（写竞争的主要来源）。回读以 CLI 的 daemon
-      // 内存态为准：解析 magpie group <id> 输出里各成员的 weight。
-      try {
-        const out = await runMagpie(["group", g.cliId], 30000);
-        const saved = parseGroupLive(out);
-        // Magpie omits the default weight=1 from its human output, and
-        // `group <id>` lists members `groups` leaves out (a model a provider
-        // does not expose: "not served: not exposed … skipped"). Require every
-        // member we wrote to be present and exact; allow the daemon to list more.
-        const expected = Object.fromEntries(Object.entries(weights).filter(([, weight]) => Number(weight) !== 1));
-        const expectedMembers = [...g.members].sort();
-        const savedMembers = [...saved.members].sort();
-        if (saved.routing !== "weight" || saved.stays !== stays
-          || !expectedMembers.every((member) => savedMembers.includes(member))
-          || Object.entries(expected).some(([member, weight]) => saved.weights[member] !== weight)) {
-          throw new Error("group readback mismatch");
-        }
-      } catch (e) {
-        throw e;
-      }
-      workingState.applied[g.cliId] = { routing: "weight", weights, stays, at: new Date().toISOString() };
-      report.tuned++;
-      log(`${g.cliId}: weight ${rows.map((r) => `${r.member.split("/")[0]}=${r.weight}`).join(" ")}`);
-    } catch (e) {
-      log(`${g.cliId}: 应用失败 ${e.message}`);
-    }
-    await sleep(20);
+    const weights = Object.fromEntries(rows.map(r => [r.member, r.weight]));
+    intents.push([g, groupIntent(g, weights, stays)]);
+  }
+  for (const [group, intent] of intents) {
+    await applyGroupIntent(group, intent, cfg, workingState, report, now);
   }
 
   if (options.contexts && cfg.contexts.enabled !== false && cfg.contexts.learn !== false) {
@@ -1669,7 +1687,7 @@ async function runOnce(paths, state, options = {}) {
     }
     if (learned) log(`context: updated ${learned} provider/model windows`);
   }
-  if (options.contexts && !dryRun) {
+  if (options.contexts && !dryRun && cfg.contexts.enabled !== false && cfg.contexts.learn !== false) {
     const written = await writeContextsBack(workingState, cfg, log);
     if (written.length) log(`context: wrote ${written.join(", ")}`);
   }

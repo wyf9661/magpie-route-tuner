@@ -82,12 +82,22 @@ async function tick() {
       lease = await acquireLease(paths);
       if (!lease) return;
     }
-    const state = (await readJson(paths.state, null)) ?? {};
-    if (cfg.enabled === true) await runOnce(paths, state, { raw, contexts: true });
+    let state = (await readJson(paths.state, null)) ?? {};
+    let report;
+    if (cfg.enabled === true) {
+      try {
+        report = await runOnce(paths, state, { raw, contexts: true });
+      } catch (err) {
+        log("tick aborted:", err.message);
+        state = (await readJson(paths.state, null)) ?? {};
+      }
+    }
     cfgCache = cfg;
     stateCache = state;
     await publishSnapshot(state);
-    if (cfg.enabled === true && cfg.dryRun !== true) await reconcileManaged(paths, cfg, log);
+    if (report && typeof report === "object" && cfg.dryRun !== true) {
+      await reconcileManaged(paths, cfg, log, report.failures.map(f => f.group));
+    }
   } catch (e) {
     log("tick 失败:", e?.message ?? e);
   } finally {

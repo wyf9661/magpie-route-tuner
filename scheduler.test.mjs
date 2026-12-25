@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathsOf, reconcileManaged, runOnce } from './tuner-core.mjs';
+
+// Only replace the external CLI. Exercise the real scheduler and persisted state.
+async function fixture(t, groups, cfg = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'rt-scheduler-'));
+  const paths = { ...pathsOf(dir), stateCache: join(dir, 'catalog.json') };
+  const bin = join(dir, 'cli.sh');
+  const previous = process.env.MAGPIE_BIN;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  await mkdir(paths.base);
+  await writeFile(paths.config, JSON.stringify({ enabled: true, addMissing: false, pruneStale: false, ...cfg }));
+  await writeFile(paths.providers, JSON.stringify({ providers: [] }));
+  await writeFile(join(dir, 'groups'), groups.join('\n'));
+  await writeFile(bin, `#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\\n' "$*" >> calls
+case "$1 $2" in
+  'groups ') cat groups ;;
+  'provider '*) exit 0 ;;
+  'group set')
+    case "$3" in
+      auto/reject) exit 1 ;;
+      auto/pin) : > pinned ;;
+      auto/good) : > weighted ;;
+    esac ;;
+  'group auto/bad'|'group auto/reject'|'group auto/pin')
+    if test "$2" = auto/pin && test -f pinned; then
+      printf 'routing order\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 b/m  B\\n       2 a/m  A\\n'
+    fi ;;
+  'group auto/default') printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 7\\n       2 b/m  B · weight 8\\n' ;;
+  'group auto/extra') printf 'routing weight\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n' ;;
+  'group auto/manual') printf 'routing manual\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n' ;;
+  'group auto/stable-'*)
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n' ;;
+  'group auto/good')
+    if test -f weighted; then
+      printf 'routing weight\\nstays turn\\nmodels 1 c/m  C · weight 8\\n       2 d/m  D · weight 8\\n'
+    else
+      printf 'routing smart\\nstays auto\\nmodels 1 c/m  C\\n       2 d/m  D\\n'
+    fi ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  process.env.MAGPIE_BIN = bin;
+  return { paths, calls: () => readFile(join(dir, 'calls'), 'utf8') };
+}
+
+test('a failed group read or a manual change must never fall through to a write', async t => {
+  const { paths, calls } = await fixture(t, [
+    'Manual now  auto/manual  weight a/m · b/m',
+    'Unreadable  auto/unreadable  weight a/m · b/m',
+    'Healthy  auto/good  smart c/m · d/m',
+  ]);
+  const report = await runOnce(paths, {});
+  const log = await calls();
+  assert.doesNotMatch(log, /group set auto\/(manual|unreadable)/);
+  assert.match(log, /group set auto\/good/);
+  assert.equal(report.tuned, 1);
+});
+
+test('an extra live member or a live weight edit blocks a stale intent', async t => {
+  const { paths, calls } = await fixture(t, [
+    'Extra  auto/extra  weight a/m · b/m',
+    'Edited  auto/default  weight · stays turn a/m · b/m',
+  ]);
+  const applied = { 'auto/default': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } };
+  const report = await runOnce(paths, { applied: structuredClone(applied) });
+  assert.doesNotMatch(await calls(), /group set/);
+  assert.deepEqual(report.failures.map(x => x.group), ['auto/extra', 'auto/default']);
+  assert.deepEqual(JSON.parse(await readFile(paths.state, 'utf8')).applied, applied);
+});
+
+test('an order intent does not rewrite membership without a host precondition', async t => {
+  const { paths, calls } = await fixture(t, ['Pin  auto/pin  weight · stays turn b/m · a/m'], { expiring: {
+    hardPriority: true, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
+  } });
+  const report = await runOnce(paths, {});
+  assert.equal(report.overridden, 0);
+  assert.equal(report.failures[0].phase, 'order-precondition');
+  assert.doesNotMatch(await calls(), /models=/);
+});
+
+test('managed groups and patterns do not write after an inconclusive read', async t => {
+  const { paths, calls } = await fixture(t, []);
+  const report = await reconcileManaged(paths, { manage: { groups: {
+    'auto/unreadable': { models: ['a/m', 'b/m'] },
+  }, patterns: { 'auto/unreadable': ['b/*'] } } }, () => {});
+  assert.equal(report.groups, 0);
+  assert.equal(report.patterns, 0);
+  assert.doesNotMatch(await calls(), /group (add|set)/);
+});
+
+test('steady census preserves 43 unchanged groups without any group write', async t => {
+  const stable = Array.from({ length: 43 }, (_, i) => `auto/stable-${i}`);
+  const summaries = stable.map(id => `Stable  ${id}  weight · stays turn a/m · b/m`);
+  const other = Array.from({ length: 46 }, (_, i) => `Manual  group/hand-${i}  manual a/m · b/m${i >= 13 ? ' · c/m' : ''}`);
+  const { paths, calls } = await fixture(t, [...summaries, ...other]);
+  const state = { rates: Object.fromEntries(['a','b','c','d'].map(p => [p, { rate: 1, at: new Date().toISOString() }])),
+    applied: Object.fromEntries(stable.map(id => [id, { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } }])) };
+  assert.equal([...summaries, ...other].reduce((sum, line) => sum + (line.match(/ [a-d]\/m/g)?.length ?? 0), 0), 211);
+  const report = await runOnce(paths, state);
+  assert.equal(report.groups, 89);
+  assert.equal(report.unchanged, 43);
+  assert.equal(report.skipReasons.manual, 46);
+  assert.equal(report.failures.length, 0);
+  const commands = (await calls()).trim().split('\n');
+  assert.equal(commands.length, 44);
+  assert.doesNotMatch(commands.join('\n'), /group set/);
+});
+
+test('a readback mismatch does not commit applied or clear the recovery record', async t => {
+  const { paths, calls } = await fixture(t, ['Restore  auto/bad  weight · stays turn b/m · a/m']);
+  const overrides = { 'auto/bad': { prevRouting: 'weight' } };
+  const report = await runOnce(paths, { overrides: structuredClone(overrides) });
+  assert.match(await calls(), /group set auto\/bad/);
+  assert.deepEqual(report.failures, [{ group: 'auto/bad', phase: 'weight-readback' }]);
+  const saved = JSON.parse(await readFile(paths.state, 'utf8'));
+  assert.deepEqual(saved.overrides, overrides);
+  assert.deepEqual(saved.applied, {});
+});
+
+test('dry run leaves the input state and group configuration untouched', async t => {
+  const { paths, calls } = await fixture(t, ['Healthy  auto/good  smart c/m · d/m'], { dryRun: true });
+  const state = {};
+  assert.equal((await runOnce(paths, state)).tuned, 1);
+  assert.deepEqual(state, {});
+  await assert.rejects(readFile(paths.state), { code: 'ENOENT' });
+  assert.doesNotMatch(await calls(), /group set/);
+});

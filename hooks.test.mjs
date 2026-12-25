@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -109,4 +109,13 @@ test('replaying usage counts distinct requests per model, ages evidence and pres
   assert.equal(after.m.samples, 0);
   assert.equal(after.m.updatedAt, first.m.updatedAt);
   assert.equal(after.m.limit, 32768);
+});
+
+test('unchanged limits and policy do not replace the module or invalidate the gateway', async t => {
+  const { root, tick } = await install(t, { enabled: true, contexts: { learn: false } });
+  const st = async () => (await Promise.all(['tuner-limits.mjs', 'tuner.gateway.js'].map(file => stat(join(root, file)))))
+    .map(s => [s.ino, s.mtimeMs]);
+  const before = await st();
+  await tick();
+  assert.deepEqual(await st(), before);
 });

@@ -845,3 +845,21 @@ test('reconcileTempQuotaPause: 在组里但找不到记录超过 12 轮仍保留
   }
 });
 
+
+test('feedback cannot promote a depleted provider or count its picks against peers', () => {
+  const cfg = withDefaults({});
+  const members = ['a/m', 'b/m', 'c/m'];
+  const good = { n: 100, ok: 100, calls: 100, okCount: 100, samples: [], failures: 0 };
+  const run = (picks, enabled = true) => scoreGroup({ members }, {
+    cfg: { ...cfg, expiring: { ...cfg.expiring, stopRouting: enabled } },
+    usage: new Map(members.map(m => [m, good])), balances: new Map(), rates: new Map(),
+    expiring: [{ providerId: 'a', available: 0.01, stopUsd: 0.02, usd: 0, expiresAt: Date.now() + 60000 }],
+    shares: { eligible: true, counts: new Map([['a/m', picks], ['b/m', 60], ['c/m', 10]]) },
+  });
+  const [dry, b, c] = run(1);
+  assert.equal(dry.weight, cfg.minWeight);
+  assert.equal(dry.feedback, undefined);
+  assert.ok(b.feedback < 1 && c.feedback > 1);
+  assert.deepEqual(run(70).slice(1).map(x => x.weight), [b.weight, c.weight]);
+  assert.ok(run(1, false)[0].weight > cfg.minWeight);
+});

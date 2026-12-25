@@ -2,6 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildProviderIndex, learnContexts, parseContextRefusal } from "./tuner-core.mjs";
 
+import { classifyRefusal } from "./context-policy.mjs";
+import { __test } from "./tuner-core.mjs";
+
 const t = "2026-12-25T00:00:00.123Z";
 const row = { t, provider: "site", model: "model", status: 400, err: "maximum context length is 128,000 tokens", route_id: "a" };
 
@@ -26,4 +29,18 @@ test("R1 does not learn session hints, rate limits or used counts", () => {
     assert.equal(parseContextRefusal(err), null, err);
   }
   assert.deepEqual(parseContextRefusal("input length and max_tokens exceed context limit: 120,000 + 9,000 > 128,000"), { window: 128000, prompt: 120000 });
+});
+
+test("session reset, hard quota, concurrency and rate are not generic site failures", () => {
+  const cases = [
+    ["Current session reached 105 model turns. Start a new conversation to continue.", "session"],
+    ["Too many concurrent requests", "concurrency"],
+    ["insufficient_quota: account credits exhausted", "quota"],
+    ["limit is 105 turns per minute; start a new conversation", "rate"],
+    ["Too many requests", "unknown"],
+  ];
+  for (const [err, kind] of cases) assert.equal(classifyRefusal(err, 429), kind, err);
+  const rows = cases.map(([err]) => ({ ...row, status: 429, err }));
+  const stats = __test.usageStats(rows, buildProviderIndex(null, rows), 24, Date.parse(t));
+  assert.equal(stats.get("site/model").failures, 1);
 });

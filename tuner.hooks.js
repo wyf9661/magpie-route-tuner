@@ -18,9 +18,8 @@ import { readFile, writeFile, rename, unlink, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  pathsOf, withDefaults, readJson, writeJsonAtomic,
-  runOnce, acquireLease, releaseLease, readUsageRows, buildProviderIndex,
-  learnContexts, enforceContextBody, writeContextsBack, reconcileManaged,
+  pathsOf, withDefaults, readJson,
+  runOnce, acquireLease, releaseLease, enforceContextBody, reconcileManaged,
 } from "./tuner-core.mjs";
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -67,32 +66,6 @@ async function publishSnapshot(state) {
 }
 
 // ---------------------------------------------------------------------------
-// 上下文一轮：回填学习 + 遗忘过期 + 回写 magpie contexts + 写 limits 模块
-// ---------------------------------------------------------------------------
-async function contextRound(dryRun) {
-  const cfg = cfgCache;
-  if (!cfg || cfg.contexts?.enabled === false || cfg.contexts?.learn === false) return;
-  let text = "";
-  try { text = await readFile(paths.usage, "utf8"); } catch { return; }
-  const rows = readUsageRows(text, cfg.windowHours);
-  const index = buildProviderIndex(await readJson(paths.providers, null), rows, []);
-  const learned = learnContexts(rows, index, stateCache);
-  const forgetMs = (cfg.contexts.forgetDays ?? 60) * 86_400_000;
-  const now = Date.now();
-  for (const models of Object.values(stateCache.contexts ?? {})) {
-    for (const [model, info] of Object.entries(models)) {
-      if (now - (info?.updatedAt ?? 0) > forgetMs) delete models[model];
-    }
-  }
-  if (learned) log(`context: 学到/更新 ${learned} 个站点模型上限`);
-  if (!dryRun) {
-    const written = await writeContextsBack(stateCache, cfg, log);
-    if (written.length) log(`context: 回写 ${written.join(", ")}`);
-    await writeJsonAtomic(paths.state, stateCache);
-  }
-}
-
-// ---------------------------------------------------------------------------
 // 后台 tick（模块级常驻）
 // ---------------------------------------------------------------------------
 let timer = null;
@@ -103,25 +76,18 @@ async function tick() {
   running = true;
   let lease;
   try {
-    await refreshCache();
-    if (cfgCache?.enabled !== true) { await publishSnapshot(stateCache); return; }
-    if (cfgCache.dryRun === true) {
-      const state = (await readJson(paths.state, null)) ?? {};
-      await runOnce(paths, state);
-      stateCache = state;
-      return;
+    const raw = await readJson(paths.config, null);
+    const cfg = withDefaults(raw);
+    if (cfg.enabled === true && cfg.dryRun !== true) {
+      lease = await acquireLease(paths);
+      if (!lease) return;
     }
-    lease = await acquireLease(paths);
-    if (!lease) return;
     const state = (await readJson(paths.state, null)) ?? {};
-    await runOnce(paths, state);
-    // contextRound 结束时把 stateCache 整份写回 state.json；stateCache 是 tick 开头
-    // refreshCache 读的旧快照，不换成 runOnce 刚改过的 state，会把本轮 applied 权重、
-    // shrinkWatch / staleWatch / lastReport 全盖回上一轮（甚至几天前）的值。
+    if (cfg.enabled === true) await runOnce(paths, state, { raw, contexts: true });
+    cfgCache = cfg;
     stateCache = state;
-    await contextRound(false);
-    await publishSnapshot(stateCache);
-    await reconcileManaged(paths, cfgCache, log);
+    await publishSnapshot(state);
+    if (cfg.enabled === true && cfg.dryRun !== true) await reconcileManaged(paths, cfg, log);
   } catch (e) {
     log("tick 失败:", e?.message ?? e);
   } finally {

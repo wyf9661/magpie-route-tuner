@@ -28,11 +28,12 @@
 //     creditBalances:{ "<provider>": 391 }, creditBurnRates:{ "<provider>": 430 } }
 // 状态 <magpie config>/route-tuner/state.json（已应用的权重、临期覆盖、倍率缓存）。
 
-import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir, stat } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, open, unlink, rmdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { clampContext, contextPolicy, estimateInputTokens, parseContextRefusal, isContextRefusal, classifyRefusal } from "./context-policy.mjs";
+import { collectLogWindow } from "./log-window.mjs";
 import { scoreGroup, actualShares, attachRouteSignals } from "./scoring.mjs";
 
 const PROVIDER = "route-tuner";
@@ -1369,40 +1370,30 @@ function resolveExpiringProviders(expiring, index) {
   return expiring;
 }
 
-async function runOnce(paths, state) {
-  const raw = await readJson(paths.config, null);
+export { collectLogWindow };
+
+async function runOnce(paths, state, options = {}) {
+  const raw = Object.hasOwn(options, "raw") ? options.raw : await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
   const cfg = withDefaults(raw);
   if (cfg.enabled !== true) return "disabled";
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
+  const { now, usageRows, routeRows } = await collectLogWindow(paths, cfg.windowHours);
   const groups = parseGroupsCli(await runMagpie(["groups"], 30000));
-  if (!groups.length) { log("没解析到任何组"); return "no-groups"; }
   const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
-
   const providersDoc = await readJson(paths.providers, null);
-  let usageText = "";
-  try { usageText = await readFile(paths.usage, "utf8"); } catch { /* 没用量就从零开始 */ }
-  const usageRows = readUsageRows(usageText, cfg.windowHours);
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
-
-  const routeRows = [];
-  try {
-    const names = (await readdir(paths.routing)).filter(n => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().slice(-8);
-    const cutoff = Date.now() - cfg.windowHours * 3600_000;
-    for (const name of names) {
-      let text = "";
-      try { text = await readFile(join(paths.routing, name), "utf8"); } catch { continue; }
-      for (const line of text.split("\n")) {
-        if (!line.trim()) continue;
-        try { const row = JSON.parse(line); if (Date.parse(row.time) >= cutoff) routeRows.push(row); } catch { /* partial final line */ }
-      }
-    }
-  } catch { /* routing trace may be disabled or unavailable */ }
   const weightedRefs = new Set(groups.map((g) => g.cliId));
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
-  const usage = usageStats(signals, index, cfg.halfLifeHours ?? 6);
+  const byGroup = new Map();
+  for (const row of signals) {
+    if (!row.initialChoice) continue;
+    if (!byGroup.has(row.groupId)) byGroup.set(row.groupId, []);
+    byGroup.get(row.groupId).push(row);
+  }
+  const usage = usageStats(signals, index, cfg.halfLifeHours, now);
   const balances = await loadBalances(paths, cfg, index);
   const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
@@ -1545,7 +1536,7 @@ async function runOnce(paths, state) {
     // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。
     const hard = cfg.expiring.hardPriority && !isPatternGroup
       ? expiring
-        .filter((e) => e.usd >= cfg.expiring.minUsd && e.expiresAt - Date.now() <= cfg.expiring.hardHours * 3600000)
+        .filter((e) => e.usd >= cfg.expiring.minUsd && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
         .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid))
       : [];
@@ -1586,7 +1577,7 @@ async function runOnce(paths, state) {
       continue;
     }
 
-    const shares = actualShares(signals, g, index, cfg.feedback?.samples ?? 150);
+    const shares = actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150);
     // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
     // 长上下文的留 turn（一轮之内不换，省缓存）。
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
@@ -1598,7 +1589,7 @@ async function runOnce(paths, state) {
     if (resting.length) log(`${g.cliId}: 恢复/未测试成员 ${resting.join(",")}`);
     workingState.decisions ??= {};
     workingState.decisions[g.cliId] = {
-      at: new Date().toISOString(), initialChoices: shares.total,
+      at: new Date(now).toISOString(), initialChoices: shares.total,
       members: rows.map(r => ({
         member: r.member, available: r.available, degraded: r.degraded,
         calls: r.calls, successes: r.okCount, successRate: r.succ,
@@ -1668,7 +1659,21 @@ async function runOnce(paths, state) {
     await sleep(20);
   }
 
-  workingState.lastRunAt = new Date().toISOString();
+  if (options.contexts && cfg.contexts.enabled !== false && cfg.contexts.learn !== false) {
+    const learned = learnContexts(signals, index, workingState);
+    const forgetMs = (cfg.contexts.forgetDays ?? 60) * 86_400_000;
+    for (const models of Object.values(workingState.contexts ?? {})) {
+      for (const [model, info] of Object.entries(models)) {
+        if (now - (info?.updatedAt ?? 0) > forgetMs) delete models[model];
+      }
+    }
+    if (learned) log(`context: updated ${learned} provider/model windows`);
+  }
+  if (options.contexts && !dryRun) {
+    const written = await writeContextsBack(workingState, cfg, log);
+    if (written.length) log(`context: wrote ${written.join(", ")}`);
+  }
+  workingState.lastRunAt = new Date(now).toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
   log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}`);

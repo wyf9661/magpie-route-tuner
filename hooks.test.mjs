@@ -25,7 +25,7 @@ async function install(t, config) {
   const stateFile = join(dir, 'state.json');
   const state = { contexts: { a: { m: { limit: 8192, updatedAt: Date.now() } } } };
   await writeFile(stateFile, JSON.stringify(state));
-  for (const name of ['package.json', 'tuner.hooks.js', 'tuner-core.mjs', 'scoring.mjs',
+  for (const name of ['package.json', 'tuner.hooks.js', 'tuner-core.mjs', 'scoring.mjs', 'log-window.mjs',
     'tuner.gateway.js', 'context-policy.mjs', 'tuner-limits.mjs']) await copy(root, name);
   const original = { setInterval, setTimeout };
   let hooks, tick;

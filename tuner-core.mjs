@@ -1099,7 +1099,16 @@ function restoreModelSelectionArgs(pid, saved = {}) {
   return { error: "保存的模型选择含 +/- 开头或关键字且含逗号，无法安全还原" };
 }
 
-async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
+// 临时额度暂停记录要在 provider 记录的变动里活下来：
+// 插件卸载/改名时 magpie 会把只有 picks 的 provider 记录收进 providers.json 的
+// pluginLeft（plugin_left.go setAside；重装时按包名认领，包名一变就认不回）。这时
+// providers.json 里连续几轮看不到它，但 provider 还在组里被路由——暂停记录是我们唯一
+// 「这站该停」的凭据，一轮看不到就删，它一回来就带着全部模型按满权重被调
+// （2026-12-24 igrok：插件改名那一轮记录被静默删除，之后临时额度 $0.00 的它被调了
+// 308 次）。所以 pluginLeft 里有它就无限期保留；纯缺失也要连续这么多轮才清，清必留日志。
+const TEMP_QUOTA_MISSING_LIMIT = 12;
+
+async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders) {
   const skip = new Set(cfg.skipProviders ?? []);
   const accounts = await readJson(paths.accounts, null);
   const checkinManaged = new Set((accounts?.accounts ?? [])
@@ -1113,6 +1122,22 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
     return doc;
   };
   const providerOf = (pid) => (providersDoc?.providers ?? []).find((p) => p?.id === pid);
+  // 「provider 还在」不等于「providers.json 里有它的记录」：插件 provider 没被选过模型
+  // 就不留记录，但它在组里照样被路由。known 是 magpie groups 列出的成员 provider
+  // （runOnce 传进来）；aside 是插件卸载时被收进 pluginLeft 的记录；deleted 是 magpie
+  // 记下的删除事件（重加后仍留着旧条目，所以只看「删除晚于暂停」）。
+  const known = new Set(knownProviders ?? []);
+  // 写在函数里、取的时候才算：pluginLeft 要等 loadProviders() 跑过才读得到。
+  const asideIds = () => new Set((providersDoc?.pluginLeft ?? []).map((l) => l?.provider?.id).filter(Boolean));
+  const lastDeletedAt = (pid) => {
+    let at = 0;
+    for (const d of providersDoc?.deleted ?? []) {
+      if (d?.id !== pid) continue;
+      const t = Date.parse(d?.at ?? "");
+      if (Number.isFinite(t) && t > at) at = t;
+    }
+    return at;
+  };
   state.tempQuotaPaused ??= {};
   state.tempQuotaSkipped ??= {};
   const result = { paused: [], resumed: [] };
@@ -1179,9 +1204,11 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
       if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
       if (state.tempQuotaPaused[pid]) continue;
       const cur = providerOf(pid);
-      if (!cur) continue;
-      if (cur.off === true || cur.noModels === true) continue; // 人工/其它机制的状态，不接管
-      if (Array.isArray(cur.match) && cur.match.length) {
+      // 记录不在不等于站不在：插件 provider 没选过模型就不留记录，但它在组里照常被路由
+      // （igrok 重装后就是这样）。组里有它就能按，按完 magpie 会为它写一条 picks 记录。
+      if (!cur && !known.has(pid)) continue;
+      if (cur?.off === true || cur?.noModels === true) continue; // 人工/其它机制的状态，不接管
+      if (Array.isArray(cur?.match) && cur.match.length) {
         // provider 自己的 match 图案让 picking() 为真：magpie 存盘 normalize 会把
         // NoModels 清掉，`provider models <id> none` 不是 Select none（照旧按图案服务）。
         const why = "provider 带模型匹配规则（match），Select none 对它不生效";
@@ -1198,13 +1225,13 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
         continue;
       }
       const saved = {
-        models: Array.isArray(cur.models) && cur.models.length ? [...cur.models] : null,
-        bestInFamily: cur.bestInFamily === true,
-        freeOnly: cur.freeOnly === true,
+        models: Array.isArray(cur?.models) && cur.models.length ? [...cur.models] : null,
+        bestInFamily: cur?.bestInFamily === true,
+        freeOnly: cur?.freeOnly === true,
       };
       // 先落记录再发命令：命令可能在 magpie Save 之后失败（例如 joinPicks 写设置失败），
       // 先把所有权记下来，才不会留下永久 Select none 却没人还原。
-      state.tempQuotaPaused[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: cur.edited ?? null };
+      state.tempQuotaPaused[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: cur?.edited ?? null };
       changed = true;
       await persist();
       let cliErr = null;
@@ -1232,8 +1259,40 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
     if (result.paused.includes(pid)) continue; // 本轮刚暂停的不在同一轮里又还原
     const recorded = state.tempQuotaPaused[pid] ?? {};
     const cur = providerOf(pid);
-    // 文档已确认可读：这里找不到才是 provider 真被删了（读不到在函数开头已经返回）。
-    if (!cur) { delete state.tempQuotaPaused[pid]; changed = true; continue; }
+    // provider 记录暂时不在 providers.json 里，不代表站没了：插件卸载/改名时 magpie 会把
+    // 只有 picks 的记录收进 pluginLeft（认不回来就一直躺着），重装后又以「全模型」重新
+    // 出现。旧版在这里一轮看不到就清账，暂停就这么丢了（2026-12-24 igrok）。现在：
+    // 除了「magpie 记了晚于本次暂停的删除」以外，都不当场清——pluginLeft 里有它、或它仍在
+    // 组里、或还没连续缺 MISSING_LIMIT 轮 → 留着，等它回来再按上；真没了才清，且一定留日志。
+    if (!cur) {
+      const miss = (Number(recorded.missingRounds) || 0) + 1;
+      recorded.missingRounds = miss; changed = true;
+      if (lastDeletedAt(pid) > (Date.parse(recorded.at ?? "") || 0)) {
+        delete state.tempQuotaPaused[pid];
+        delete state.tempQuotaSkipped[pid];
+        changed = true;
+        log(`${pid}: provider 已被删除（删除记录晚于暂停），清掉临时额度暂停记录`);
+        continue;
+      }
+      const aside = asideIds().has(pid);
+      if (aside || known.has(pid) || miss < TEMP_QUOTA_MISSING_LIMIT) {
+        if (!recorded.missingLogged) {
+          recorded.missingLogged = true; changed = true;
+          const why = aside ? "插件卸载把它收进了 pluginLeft" : known.has(pid) ? "它仍在组里被路由" : "可能正在重装/重写";
+          log?.(`${pid}: providers.json 里暂时看不到它的记录（${why}），保留临时额度暂停记录，等它回来再确认`);
+        }
+        continue;
+      }
+      delete state.tempQuotaPaused[pid];
+      delete state.tempQuotaSkipped[pid];
+      changed = true;
+      log(`${pid}: provider 已不存在（连续 ${miss} 轮找不到，也不在 pluginLeft/组里），清掉临时额度暂停记录`);
+      continue;
+    }
+    // 记录回来了。「它曾离开过」的记号（missingRounds）要一直留到本轮确实把暂停按住
+    // （noModels）或额度已恢复为止：只消记号、重按又没成，下一轮 wasMissing 就成了 false，
+    // 会被误判成「人工把模型选回来」把记录清掉——事故重演。
+    const wasMissing = Number(recorded.missingRounds) > 0;
     // 只看可见状态，不看 edited：别的操作可能顺手保存 provider 把 edited 改了；
     // 人工把模型选回来（noModels 不再是 true）或把 provider 关了，才放弃接管。
     if (cur.off === true) {
@@ -1242,9 +1301,53 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log) {
       continue;
     }
     if (cur.noModels !== true) {
+      // noModels 没了有两种可能：
+      // ① 人工把模型选回来（记录一直在，从没消失过）→ 放弃接管。
+      // ② provider 记录被插件重装/改名重建（我们看到它消失过）→ 这是暂停丢了，不是人工恢复。
+      //    额度若已新鲜恢复就清账；否则重新按上，别让它带着全模型被调（308 次就是这么来的）。
+      if (wasMissing && enabled && !skip.has(pid) && !checkinManaged.has(pid)) {
+        if (Array.isArray(cur.match) && cur.match.length) {
+          const why = "provider 带模型匹配规则（match），重新按 Select none 对它不生效";
+          if (state.tempQuotaSkipped[pid] !== why) {
+            state.tempQuotaSkipped[pid] = why; changed = true;
+            log?.(`${pid}: ${why}，保留暂停记录`);
+          }
+          continue;
+        }
+        const parsed = await freshTempQuota(pid);
+        const threshold = recorded.stopUsd ?? stopUsd;
+        const recovered = parsed && Number.isFinite(parsed.available) && parsed.available >= threshold;
+        if (!recovered) {
+          if (cfg.dryRun) {
+            result.paused.push(pid);
+            log(`[dry-run] ${pid}: 记录被重装重建、模型又全暴露，临时额度仍不足，重新暂停路由`);
+            continue;
+          }
+          try { await runMagpie(["provider", "models", pid, "none"], 30000); }
+          catch (err) { log?.(`重新暂停 ${pid} 失败：${err?.message ?? err}，保留记录下一轮再试`); continue; }
+          const doc = await loadProviders();
+          const after = doc ? providerOf(pid) : null;
+          if (after?.noModels === true) {
+            recorded.edited = after.edited ?? recorded.edited;
+            recorded.at = new Date().toISOString(); // 重按后以这次为准（删除记录的比较基准）
+            delete recorded.missingRounds; delete recorded.missingLogged;
+            delete state.tempQuotaSkipped[pid];
+            changed = true; await persist();
+            result.paused.push(pid);
+            log(`${pid}: 记录被重装重建后模型又全暴露（临时额度${parsed ? ` $${parsed.available}` : "读数未知"}仍不足），重新暂停路由（保持启用，模型仅看用量）`);
+          } else {
+            log?.(`重新暂停 ${pid} 未生效：noModels 没置上，保留记录下一轮再试`);
+          }
+          continue;
+        }
+      }
       delete state.tempQuotaPaused[pid]; changed = true;
       log(`${pid}: 模型已恢复（不再是仅看用量），清掉暂停记录`);
       continue;
+    }
+    // 仍在仅看用量：这一轮的暂停是实打实的，之前「暂时看不到」的记号可以清了。
+    if (recorded.missingRounds || recorded.missingLogged) {
+      delete recorded.missingRounds; delete recorded.missingLogged; changed = true;
     }
     let why = "";
     if (!enabled) why = "stopRouting 已关闭";
@@ -1352,7 +1455,7 @@ async function runOnce(paths, state) {
     // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。
     if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
   }
-  await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log);
+  await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders);
 
   workingState.applied ??= {};
   workingState.overrides ??= {};

@@ -208,7 +208,12 @@ if (args[0] === 'provider' && args[1] === 'on') {
   }
 } else if (args[0] === 'provider' && args[1] === 'models') {
   const doc = readDoc();
-  const p = (doc.providers ?? []).find((x) => x.id === args[2]);
+  let p = (doc.providers ?? []).find((x) => x.id === args[2]);
+  // Select none on a provider with no record writes one, as magpie's picks do
+  if (!p && args.slice(3).join(' ') === 'none') {
+    p = { id: args[2] };
+    (doc.providers ??= []).push(p);
+  }
   if (p) {
     const rest = args.slice(3);
     if (rest.length === 1 && rest[0] === 'none') {
@@ -605,3 +610,238 @@ test('reconcileTempQuotaPause: 迁移旧 tempQuotaOff——edited 一致才 prov
     if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
   }
 });
+
+// 2026-12-24 igrok：插件改名重装那一轮，providers.json 里它的记录被 setAside 收进
+// pluginLeft，旧代码一轮看不到就静默删除 state.tempQuotaPaused[igrok]；记录随后以全模型
+// 重建，$0.00 的站被按满权重调了 308 次。以下四条守住「暂停记录不能因为记录变动而丢」。
+
+const tempQuotaRow = (display) => ({
+  'igrok/x': { at: new Date().toISOString(), quota: { provider: 'igrok', windows: [{ name: '临时额度', display, resetsAt: null }] } },
+});
+
+async function tempQuotaFixture(withCallLog = true) {
+  const dir = await mkdtemp(join(tmpdir(), 'rt-'));
+  await mkdir(join(dir, 'route-tuner'), { recursive: true });
+  await mkdir(join(dir, 'newapi-checkin'), { recursive: true });
+  const paths = pathsOf(dir);
+  const calls = withCallLog ? await fakeMagpie(dir, paths) : null;
+  await writeFile(paths.accounts, JSON.stringify({ accounts: [] }));
+  await writeFile(paths.quotas, JSON.stringify(tempQuotaRow('$0.00')));
+  return { dir, paths, calls };
+}
+
+const pausedRecord = () => ({ igrok: { at: new Date().toISOString(), stopUsd: 0.066, saved: { models: null }, edited: 't1' } });
+
+test('reconcileTempQuotaPause: 记录被插件收进 pluginLeft 时暂停记录保留，装回来仍接管', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({
+    providers: [],
+    pluginLeft: [{ package: 'magpie-newapi', provider: { id: 'igrok', noModels: true, edited: 't1' } }],
+    deleted: [],
+  }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const logs = [];
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], (...a) => logs.push(a.join(' ')));
+    assert.deepEqual(r.resumed, []);
+    assert.ok(st.tempQuotaPaused.igrok, 'pluginLeft 里有它就不能当成 provider 已删');
+    assert.equal((await readCalls(calls)).length, 0, '既不该还原也不该重发命令');
+    assert.ok(logs.some((l) => l.includes('pluginLeft')), '保留要留一次日志');
+    // takeBackLeft 把它放回来（带 noModels）：继续接管，等额度
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', noModels: true, edited: 't1' }], pluginLeft: [] }));
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r2.resumed, []);
+    assert.ok(st.tempQuotaPaused.igrok);
+    assert.equal(st.tempQuotaPaused.igrok.missingRounds, undefined, '回来了就清缺失计数');
+    assert.equal((await readCalls(calls)).length, 0);
+    // 新鲜读数恢复 → 按暂停前的选择还原
+    await writeFile(paths.quotas, JSON.stringify(tempQuotaRow('$9.00')));
+    const r3 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r3.resumed, ['igrok']);
+    assert.deepEqual((await readCalls(calls)).at(-1), ['provider', 'models', 'igrok', 'all']);
+    assert.deepEqual(st.tempQuotaPaused, {});
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 记录纯缺失时数满 12 轮才清账，且一定留日志', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const logs = [];
+  const log = (...a) => logs.push(a.join(' '));
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    for (let i = 0; i < 11; i++) {
+      await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+      assert.ok(st.tempQuotaPaused.igrok, `第 ${i + 1} 轮还不能清`);
+    }
+    assert.equal(st.tempQuotaPaused.igrok.missingRounds, 11);
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    assert.equal(st.tempQuotaPaused.igrok, undefined, '满 12 轮才当真没了');
+    assert.equal(logs.filter((l) => l.includes('provider 已不存在')).length, 1, '清理必须留一条日志');
+    assert.equal((await readCalls(calls)).length, 0);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 记录消失后以全模型重建（插件重装）→ 额度仍不足就重新暂停', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const logs = [];
+  const log = (...a) => logs.push(a.join(' '));
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log); // 这一轮它不见了
+    assert.ok(st.tempQuotaPaused.igrok);
+    // 重装：记录重建，模型全暴露（这就是事故现场）
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', models: ['a', 'b'], edited: 't2' }], deleted: [] }));
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    assert.deepEqual(r.paused, ['igrok'], '重建后模型又全暴露要重新按上');
+    const p = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];
+    assert.equal(p.noModels, true);
+    assert.ok(st.tempQuotaPaused.igrok.edited, '记下重按后的 edited');
+    // 额度新鲜恢复 → 还原并清账（不再反复重按）
+    await writeFile(paths.quotas, JSON.stringify(tempQuotaRow('$9.00')));
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    assert.deepEqual(r2.resumed, ['igrok']);
+    assert.deepEqual(st.tempQuotaPaused, {});
+    assert.deepEqual((await readCalls(calls)).at(-1), ['provider', 'models', 'igrok', 'all']);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: providers.json 无记录但在组里仍被路由 → 也能按上', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const expiring = [{ providerId: 'igrok', usd: 0, available: 0, expiresAt: Date.now() + 3600_000, tempQuota: true, stopUsd: 0.066 }];
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    const st = {};
+    const r0 = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, () => {});
+    assert.deepEqual(r0.paused, [], '组里也没有它时才不接管');
+    assert.equal((await readCalls(calls)).length, 0);
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, expiring, () => {}, ['igrok']);
+    assert.deepEqual(r.paused, ['igrok']);
+    const p = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];
+    assert.equal(p.id, 'igrok');
+    assert.equal(p.noModels, true);
+    assert.ok(st.tempQuotaPaused.igrok);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 重按失败/未生效时保留「曾离开」记号，下一轮仍会重按而不是清账', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const logs = [];
+  const log = (...a) => logs.push(a.join(' '));
+  const prevBin = process.env.MAGPIE_BIN, prevMatch = process.env.FAKE_FAIL_MATCH, prevMode = process.env.FAKE_FAIL_MODE;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log); // 它不见了
+    assert.equal(st.tempQuotaPaused.igrok.missingRounds, 1);
+    // 重建（全模型），重按命令在写盘前失败
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', models: ['a'], edited: 't2' }], deleted: [] }));
+    process.env.FAKE_FAIL_MATCH = 'provider models igrok none';
+    process.env.FAKE_FAIL_MODE = 'before';
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    assert.ok(st.tempQuotaPaused.igrok, '重按失败不能把记录清掉');
+    assert.equal(st.tempQuotaPaused.igrok.missingRounds, 1, '失败后必须保留「曾离开」记号');
+    // 失败放行：下一轮仍按 wasMissing 重按成功，然后才清记号
+    delete process.env.FAKE_FAIL_MATCH;
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    assert.deepEqual(r.paused, ['igrok'], '下一轮仍要重按，不能被当成人工恢复');
+    assert.ok(st.tempQuotaPaused.igrok);
+    assert.equal(st.tempQuotaPaused.igrok.missingRounds, undefined);
+    assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, true);
+    assert.ok(!logs.some((l) => l.includes('模型已恢复') && l.includes('清掉暂停记录')), '失败路径不能走到人工恢复清账');
+    assert.ok((await readCalls(calls)).filter((a) => a[1] === 'models').length >= 2);
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+    if (prevMatch === undefined) delete process.env.FAKE_FAIL_MATCH; else process.env.FAKE_FAIL_MATCH = prevMatch;
+    if (prevMode === undefined) delete process.env.FAKE_FAIL_MODE; else process.env.FAKE_FAIL_MODE = prevMode;
+  }
+});
+
+test('reconcileTempQuotaPause: 曾离开且模型又暴露，但新鲜读数已恢复 → 清账不重按', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', models: ['a'], edited: 't2' }], deleted: [] }));
+    await writeFile(paths.quotas, JSON.stringify(tempQuotaRow('$9.00')));
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r.paused, []);
+    assert.deepEqual(r.resumed, []);
+    assert.deepEqual(st.tempQuotaPaused, {}, '额度已恢复时不再重按，直接清账');
+    assert.equal((await readCalls(calls)).length, 0, '恢复后不发任何命令');
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 曾离开后回来、无新鲜读数 → 也重按；重按后刷新 at 并能在删除时及时清账', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths, calls } = await tempQuotaFixture();
+  await writeFile(paths.quotas, JSON.stringify({})); // 没有任何读数
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'igrok', models: ['a'], edited: 't2' }], deleted: [] }));
+    const r = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {});
+    assert.deepEqual(r.paused, ['igrok'], '没有新鲜读数证明恢复，就要重按');
+    assert.ok(Date.parse(st.tempQuotaPaused.igrok.at) >= Date.now() - 5000, '重按后 at 应刷新');
+    assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, true);
+    // 用户随后删除 provider：deleted 记录晚于重按时间 → 立刻清账（即使它还在组里）
+    await writeFile(paths.providers, JSON.stringify({
+      providers: [],
+      deleted: [{ id: 'igrok', at: new Date(Date.now() + 1000).toISOString() }],
+    }));
+    const logs = [];
+    await reconcileTempQuotaPause(paths, withDefaults(null), st, [], (...a) => logs.push(a.join(' ')), ['igrok']);
+    assert.equal(st.tempQuotaPaused.igrok, undefined, '删除记录晚于暂停时间就清账，不能被 known 挡住');
+    assert.ok(logs.some((l) => l.includes('provider 已被删除')));
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+
+test('reconcileTempQuotaPause: 在组里但找不到记录超过 12 轮仍保留（组里还在路由）', async () => {
+  const { reconcileTempQuotaPause } = await import('./tuner-core.mjs');
+  const { paths } = await tempQuotaFixture();
+  await writeFile(paths.providers, JSON.stringify({ providers: [], deleted: [] }));
+  const st = { tempQuotaPaused: pausedRecord() };
+  const prevBin = process.env.MAGPIE_BIN;
+  process.env.MAGPIE_BIN = join(paths.base, '..', 'fake-magpie.mjs');
+  try {
+    for (let i = 0; i < 20; i++) await reconcileTempQuotaPause(paths, withDefaults(null), st, [], () => {}, ['igrok']);
+    assert.ok(st.tempQuotaPaused.igrok, 'known 里还有它（组里在路由）就不能清');
+  } finally {
+    if (prevBin === undefined) delete process.env.MAGPIE_BIN; else process.env.MAGPIE_BIN = prevBin;
+  }
+});
+

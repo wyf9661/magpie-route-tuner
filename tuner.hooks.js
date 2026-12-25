@@ -12,13 +12,15 @@
 // 包里没有 provider 入口（package.json 只有 magpie.hooks/magpie.gateway）→
 // GatewayOnly → 不出现在供应商列表。
 
-import { readFile, writeFile, utimes } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { contextPolicy } from "./context-policy.mjs";
+import { readFile, writeFile, rename, unlink, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   pathsOf, withDefaults, readJson, writeJsonAtomic,
   runOnce, acquireLease, releaseLease, readUsageRows, buildProviderIndex,
-  learnContexts, learnContextRow, enforceContextBody, writeContextsBack, reconcileManaged,
+  learnContexts, enforceContextBody, writeContextsBack, reconcileManaged,
 } from "./tuner-core.mjs";
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -33,38 +35,35 @@ const gatewayPath = fileURLToPath(new URL("./tuner.gateway.js", import.meta.url)
 // 内存缓存：onRequest 热路径用。tick 与学习时刷新。
 let cfgCache = null;
 let stateCache = null;
-let indexCache = { ids: new Set(), alias: new Map() };
-
 async function refreshCache() {
   cfgCache = withDefaults(await readJson(paths.config, null));
   stateCache = (await readJson(paths.state, null)) ?? {};
-  indexCache = buildProviderIndex(await readJson(paths.providers, null), [], []);
 }
 
-// 学到的极限写成 tuner-limits.mjs，供 tuner.gateway.js（moejs）import。
-// moejs 没有 fs，只能编译期读这份；站点上下文窗口稳定，插件重载即刷新。
-// 学到的极限写成 tuner-limits.mjs（本地状态，gitignore，不进仓库），供 tuner.gateway.js
-// （moejs）import。moejs 没有 fs，只能编译期读这份；而 middleware 的重编译只由 stamp
-// 触发、stamp 只跟踪中间件文件本身的 modTime——所以值变了就 bump tuner.gateway.js 的
-// mtime，让 stamp 变化、middleware 重编译拿到新极限。
-let lastLimitsJson = null;
-async function writeLimitsModule(state) {
-  const limits = {};
+// The host only watches the gateway entry's timestamp, not its dependencies.
+// Publish switches even when learning is off or usage is unavailable.
+let lastSource = null;
+async function publishSnapshot(state) {
+  const policy = contextPolicy({ ...cfgCache.contexts, enabled: cfgCache.enabled === true && cfgCache.contexts.enabled !== false });
+  const limits = Object.create(null);
   for (const [pid, models] of Object.entries(state?.contexts ?? {})) {
     for (const [model, info] of Object.entries(models ?? {})) {
-      if (info?.limit > 0) { (limits[pid] ??= {})[model] = info.limit; }
+      if (info?.limit > 0) { (limits[pid] ??= Object.create(null))[model] = info.limit; }
     }
   }
-  const json = JSON.stringify(limits, null, 2);
-  const src = "// 由 tuner.hooks.js 每轮回写（moejs 无 fs，只能 import 这份）。本地状态，不进仓库。\n"
-    + "export const LIMITS = " + json + ";\n";
-  await writeFile(limitsPath, src, "utf8");
-  if (json !== lastLimitsJson) {
-    lastLimitsJson = json;
+  const src = `export const LIMITS = ${JSON.stringify(limits)};\nexport const POLICY = ${JSON.stringify(policy)};\n`;
+  if (src === lastSource) return;
+  const tmp = `${limitsPath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, src, { mode: 0o600 });
+    await rename(tmp, limitsPath);
     const now = new Date();
-    await utimes(gatewayPath, now, now); // stamp 变 → middleware 重编译
+    await utimes(gatewayPath, now, now);
+    lastSource = src;
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    log(`limits 模块写失败: ${err?.message ?? err}`);
   }
-  return limits;
 }
 
 // ---------------------------------------------------------------------------
@@ -89,7 +88,6 @@ async function contextRound(dryRun) {
   if (!dryRun) {
     const written = await writeContextsBack(stateCache, cfg, log);
     if (written.length) log(`context: 回写 ${written.join(", ")}`);
-    try { await writeLimitsModule(stateCache); } catch (e) { log(`limits 模块写失败: ${e?.message ?? e}`); }
     await writeJsonAtomic(paths.state, stateCache);
   }
 }
@@ -106,12 +104,11 @@ async function tick() {
   let lease;
   try {
     await refreshCache();
-    if (cfgCache?.enabled !== true) return;
+    if (cfgCache?.enabled !== true) { await publishSnapshot(stateCache); return; }
     if (cfgCache.dryRun === true) {
       const state = (await readJson(paths.state, null)) ?? {};
       await runOnce(paths, state);
       stateCache = state;
-      await contextRound(true);
       return;
     }
     lease = await acquireLease(paths);
@@ -123,6 +120,7 @@ async function tick() {
     // shrinkWatch / staleWatch / lastReport 全盖回上一轮（甚至几天前）的值。
     stateCache = state;
     await contextRound(false);
+    await publishSnapshot(stateCache);
     await reconcileManaged(paths, cfgCache, log);
   } catch (e) {
     log("tick 失败:", e?.message ?? e);
@@ -143,7 +141,7 @@ function startTimer() {
 // 加载即写一份 limits（有 state 用 state、没有就空）：首次安装时 middleware 编译期要
 // import 这份，先有它才不至于编译失败；值有变化再 bump mtime 触发重编译。
 refreshCache()
-  .then(async () => { try { await writeLimitsModule(stateCache); } catch { /* 还没 state */ } })
+  .then(() => publishSnapshot(stateCache))
   .then(startTimer)
   .catch(() => startTimer());
 
@@ -154,7 +152,7 @@ refreshCache()
 export function onRequest(body, ctx) {
   try {
     const cfg = cfgCache;
-    if (cfg?.contexts?.enabled === false || cfg?.contexts?.enforce === false) return;
+    if (cfg?.enabled !== true || cfg?.contexts?.enabled === false || cfg?.contexts?.enforce === false) return;
     const model = body?.model;
     if (typeof model !== "string") return;
     const slash = model.indexOf("/");
@@ -164,7 +162,7 @@ export function onRequest(body, ctx) {
     if (!stateCache?.contexts?.[pid]) return;
     const out = enforceContextBody(body, pid, sub, stateCache, cfg);
     if (out !== body) {
-      log(`context: ${pid}/${sub} max_tokens 压到 ${out.max_tokens ?? out.max_completion_tokens}（onRequest）`);
+      log(`context: ${pid}/${sub} 输出上限压到 ${out.max_tokens ?? out.max_completion_tokens ?? out.max_output_tokens}（onRequest）`);
       return out;
     }
   } catch { /* 尽力而为 */ }

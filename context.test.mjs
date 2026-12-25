@@ -81,9 +81,10 @@ test('learnContextRow: served 优先于 model，group/ 跳过', () => {
 
 test('learnContexts: 多行累计', () => {
   const state = {};
+  const t = new Date().toISOString();
   const n = learnContexts([
-    { provider: 'caic-metapi', model: 'a', status: 400, err: USER_ERR },
-    { provider: 'igrok', model: 'b', status: 400, err: USER_ERR },
+    { t, provider: 'caic-metapi', model: 'a', status: 400, err: USER_ERR },
+    { t, provider: 'igrok', model: 'b', status: 400, err: USER_ERR },
     { provider: 'caic-metapi', model: 'a', status: 200, err: '' },
   ], IDX, state);
   assert.equal(n, 2);
@@ -146,4 +147,21 @@ test('writeContextsBack: 写失败记冷却，同一 limit 下一轮不重复打
     if (prevBin === undefined) delete process.env.MAGPIE_BIN;
     else process.env.MAGPIE_BIN = prevBin;
   }
+});
+
+test('usage without route ids falls back to rid or full timestamps, never to rescan time', () => {
+  const row = { provider: 'igrok', model: 'm', status: 400, err: USER_ERR };
+  const earlier = '2026-01-01T00:00:00.100200300Z';
+  const latest = '2026-01-01T00:01:00.100200300Z';
+  const rows = [{ ...row, t: latest, rid: 'r' }, { ...row, t: earlier, rid: 'r' },
+    { ...row, t: earlier }, { ...row, t: earlier }, { ...row, t: earlier.replace('300Z', '301Z') }];
+  const state = {};
+  assert.equal(learnContexts(rows, IDX, state), 1);
+  assert.equal(state.contexts.igrok.m.samples, 3);
+  const saved = JSON.stringify(state);
+  assert.equal(learnContexts(rows, IDX, state), 0);
+  assert.equal(JSON.stringify(state), saved);
+  learnContexts([{ ...row, t: earlier, err: 'maximum context length is 8192 tokens' }], IDX, state);
+  assert.equal(state.contexts.igrok.m.limit, 524288);
+  assert.equal(state.contexts.igrok.m.updatedAt, Date.parse(latest));
 });

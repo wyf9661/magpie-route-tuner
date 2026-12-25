@@ -6,8 +6,11 @@ import { onProvider, onUsage } from './tuner.gateway.js';
 const ERR = "This model's maximum context length is 524288 tokens. However, you requested 383999 output tokens and your prompt contains at least 140290 input tokens, for a total of at least 524289 tokens.";
 const CTX = { provider: { ID: 'caic-metapi', Name: 'CAIC-Metapi', Model: 'deepseek-v4.1-flash' } };
 
-test('onUsage 学上限 → onProvider 发送前压顶', async () => {
+test.beforeEach(() => {
   onUsage({ status: 400, provider: 'caic-metapi', model: 'deepseek-v4.1-flash', err: ERR });
+});
+
+test('onUsage 学上限 → onProvider 发送前压顶', async () => {
   const body = { model: 'deepseek-v4.1-flash', max_tokens: 383999, messages: [{ role: 'user', content: 'x'.repeat(140290 * 4) }] };
   const out = await onProvider(body, CTX);
   assert.notEqual(out, undefined, '应返回压过的 body');
@@ -101,9 +104,24 @@ test('onProvider ctx.provider 是字符串也能接（兜底）', async () => {
   assert.ok(out && out.max_tokens < 383999);
 });
 
-test('动态 import 不抛（limits 在/不在都优雅）', async () => {
-  // node 下动态 import 能拿到本地 tuner-limits.mjs（有数据）；moejs 下文件缺失走 catch。
-  // 这里只验证 onProvider 调用本身永不抛、返回 undefined 或压过的 body。
-  const out = await onProvider({ model: 'deepseek-v4.1-flash', max_tokens: 383999, messages: [{ role: 'user', content: 'x'.repeat(400) }] }, CTX);
-  assert.ok(out === undefined || (out && typeof out.max_tokens === 'number'));
+test('the shipped limits stub is usable without a generated snapshot', async () => {
+  const { onProvider: fresh } = await import('./tuner.gateway.js?fresh');
+  assert.equal(fresh({ model: 'm', max_output_tokens: 999999 }, { provider: 'unknown' }), undefined);
+});
+
+test('Responses and Chat use the same output budget in both hooks', async () => {
+  const { enforceContextBody } = await import('./tuner-core.mjs');
+  const ctx = { provider: { ID: 'site', Model: 'm' } };
+  const state = { contexts: { site: { m: { limit: 524288 } } } };
+  onUsage({ status: 400, provider: 'site', served: 'm', err: ERR });
+  for (const field of ['max_output_tokens', 'max_tokens', 'max_completion_tokens']) {
+    const body = { model: 'm', input: 'x'.repeat(300000), tools: [{ description: 'd'.repeat(200000) }], [field]: 400000 };
+    const direct = enforceContextBody(body, 'site', 'm', state, {});
+    const attempt = onProvider(body, ctx);
+    assert.ok(attempt && attempt[field] < 400000, field);
+    assert.deepEqual(direct, attempt);
+    assert.equal(body[field], 400000);
+    assert.equal(onProvider(attempt, ctx), undefined);
+    assert.deepEqual(Object.keys(attempt), Object.keys(body));
+  }
 });

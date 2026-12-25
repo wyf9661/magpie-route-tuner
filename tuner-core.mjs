@@ -32,6 +32,7 @@ import { mkdir, readFile, writeFile, rename, open, unlink, readdir, rmdir, stat 
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { clampContext, contextPolicy, estimateInputTokens, parseContextRefusal, isContextRefusal, classifyRefusal } from "./context-policy.mjs";
 import { scoreGroup, actualShares, attachRouteSignals } from "./scoring.mjs";
 
 const PROVIDER = "route-tuner";
@@ -78,7 +79,7 @@ const DEFAULTS = {
   expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
-  contexts: { enabled: true, learn: true, enforce: true, writeBack: true, marginTokens: 2048, minReplyTokens: 1024, forgetDays: 60 },
+  contexts: { ...contextPolicy(), writeBack: true, forgetDays: 60 },
   manage: { groups: {}, aliases: {}, patterns: {} },
   skipProviders: [],
   onlyGroups: [],
@@ -126,8 +127,14 @@ async function writeJsonAtomic(path, value, mode = 0o600) {
   await rename(tmp, path);
 }
 
+function normalizedHalfLife(hours) {
+  const value = Number(hours);
+  return Number.isFinite(value) && value > 0 ? Math.max(1, value) : DEFAULTS.halfLifeHours;
+}
+
 function withDefaults(cfg) {
   const merged = { ...DEFAULTS, ...(cfg ?? {}) };
+  merged.halfLifeHours = normalizedHalfLife(merged.halfLifeHours);
   merged.exponents = {
     quality: clamp(finite(cfg?.exponents?.quality, DEFAULTS.exponents.quality), 0, 4),
     balance: clamp(finite(cfg?.exponents?.balance, DEFAULTS.exponents.balance), 0, 2),
@@ -530,13 +537,16 @@ function readUsageRows(text, windowHours) {
 
 // 时间衰减：越近的调用越算数（半衰期默认 24h）。
 // n/ok 是衰减后的权重和，calls/okCount 是整数计数（判"零成功"用）。
-function usageStats(rows, index, halfLifeHours = 6) {
+function usageStats(rows, index, halfLifeHours, now = Date.now()) {
+  const decayHours = normalizedHalfLife(halfLifeHours);
   const stats = new Map();
-  const now = Date.now();
   const positive = (x) => typeof x === "number" && Number.isFinite(x) && x > 0 ? x : null;
   for (const r of [...rows].sort((a, b) => Date.parse(a.t) - Date.parse(b.t))) {
     // Caller cancellation and gateway side jobs are not site reliability observations.
     if (!r.provider || r.kind || Number(r.status) === 499 || !Number.isFinite(Number(r.status))) continue;
+    const status = Number(r.status);
+    if ([400, 403, 413, 422, 429].includes(status)
+      && classifyRefusal(r.err ?? r.error ?? r.message, status) !== "unknown") continue;
     const pid = resolvePid(r.observedProvider ?? r.provider, index);
     const model = r.served ?? r.model;
     if (!model || String(model).startsWith("group/")) continue;
@@ -545,7 +555,7 @@ function usageStats(rows, index, halfLifeHours = 6) {
     if (!s) { s = { n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [], failures: 0, successStreak: 0, lastFailureAt: 0 }; stats.set(key, s); }
     const at = Date.parse(r.t);
     const ageH = Number.isFinite(at) ? Math.max(0, (now - at) / 3600000) : 0;
-    const w = Math.pow(0.5, ageH / Math.max(1, halfLifeHours));
+    const w = Math.pow(0.5, ageH / decayHours);
     s.n += w;
     s.calls++;
     if (Number(r.status) !== 200) {
@@ -824,96 +834,64 @@ async function loadExpiring(paths, cfg) {
 // ---------------------------------------------------------------------------
 // 上下文极限：从 400 学每站真实上限，发送前压 max_tokens
 // ---------------------------------------------------------------------------
-// 拒绝报文里的 window 就是站点对该模型的真实上限——插件学它，不用手配 contexts。
-// 正则与 magpie gateway 的 tooLongRe / windowAndPrompt 同源（gateway.go:7309）。
-const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
-
-// 从拒绝报文解析窗口（该模型上限）与提示词规模（报文给了才有）。
-function parseContextRefusal(msg) {
-  const text = String(msg ?? "");
-  if (!text || !CONTEXT_REFUSAL_RE.test(text)) return null;
-  // k/m 后缀："270k" → 270000、"1.5m" → 1500000（jarvisai 的 "270k tokens" 曾学成 270）
-  const num = (s, suffix) => {
-    let n = Number(String(s ?? "").replace(/,/g, ""));
-    if (!Number.isFinite(n)) return 0;
-    if (/k/i.test(suffix ?? "")) n *= 1000;
-    else if (/m/i.test(suffix ?? "")) n *= 1_000_000;
-    return Math.round(n);
-  };
-  // Anthropic："input length and max_tokens exceed context limit: 197202 + 21333 > 200000"
-  const anthro = text.match(/input length and .{0,3}max_tokens.{0,3} exceed context limit:\s*(\d+)\s*\+\s*\d+\s*>\s*(\d+)/i);
-  if (anthro) return { window: num(anthro[2]), prompt: num(anthro[1]) };
-  let window = 0;
-  const w = text.match(/maximum context length is[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/maximum (?:allowed )?(?:input |prompt )?(?:length|context|tokens?)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/context (?:window|length)[^\d]{0,12}(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/prompt is too long:\s*[\d,]+\s*tokens?\s*>\s*(\d+(?:\.\d+)?)\s*([kKmM](?![a-zA-Z]))?/i)
-    || text.match(/(\d+(?:\.\d+)?)\s*(?:tokens)?\s*maximum/i);
-  if (w) window = num(w[1], w[2]);
-  let prompt = null;
-  const p = text.match(/(?:your prompt contains at least|prompt token count of)\s*([\d,]+)/i)
-    || text.match(/prompt is too long:\s*([\d,]+)/i)
-    || text.match(/\((\d+) in the messages,/i);
-  if (p) prompt = Number(String(p[1]).replace(/,/g, ""));
-  return window > 0 ? { window, prompt } : null;
-}
-
-function isContextRefusal(msg) { return CONTEXT_REFUSAL_RE.test(String(msg ?? "")); }
-
-// onProvider 拿不到 magpie 的精确输入计数。CJK 约 1 token/字、其余约 4 字符/token，
-// 偏高估，再减 marginTokens——宁可多压一点，不放一发放过去再吃 400。
-function estimateInputTokens(body) {
-  let cjk = 0, other = 0;
-  const count = (s) => {
-    if (typeof s !== "string") return;
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if ((c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)
-        || (c >= 0x3000 && c <= 0x303f) || (c >= 0x3040 && c <= 0x30ff) || (c >= 0xac00 && c <= 0xd7af)) cjk++;
-      else other++;
+// Each pass consumes a complete usage window. Request identities stay in memory;
+// they are never written to state or copied into the gateway snapshot.
+function learnContexts(rows, index, state, fullWindow = true) {
+  const observations = new Map();
+  for (const row of rows ?? []) {
+    if (row?.kind || ![400, 413, 422, 429].includes(Number(row?.status))) continue;
+    const parsed = parseContextRefusal(row.err ?? row.error ?? row.message);
+    if (!parsed?.window) continue;
+    const pid = resolvePid(row.observedProvider ?? row.provider, index);
+    const model = row.served ?? row.model;
+    if (!pid || !model || String(model).startsWith("group/") || pid === "__proto__" || model === "__proto__") continue;
+    const key = JSON.stringify([pid, model]);
+    const item = observations.get(key) ?? { pid, model, seen: new Set(), first: Infinity, latest: -Infinity };
+    const time = Date.parse(row.t);
+    if (!Number.isFinite(time) && fullWindow) continue;
+    const at = Number.isFinite(time) ? time : Date.now();
+    const id = row.route_id ?? row.rid;
+    const identity = id == null || id === ""
+      ? JSON.stringify([row.t ?? at, row.status, parsed.window, parsed.prompt])
+      : JSON.stringify([row.route_id == null ? "request" : "route", id]);
+    item.seen.add(identity);
+    item.first = Math.min(item.first, at);
+    if (at >= item.latest) {
+      item.latest = at;
+      item.limit = parsed.window;
+      item.prompt = parsed.prompt ?? null;
     }
-  };
-  const msgs = Array.isArray(body?.messages) ? body.messages : [];
-  for (const m of msgs) {
-    const c = m?.content;
-    if (typeof c === "string") count(c);
-    else if (Array.isArray(c)) for (const part of c) {
-      if (typeof part === "string") count(part);
-      else if (part && typeof part === "object") { count(part.text); if (part.type === "image" || part.type === "image_url") other += 4800; }
-    }
-    other += 16; // 每消息开销
+    observations.set(key, item);
   }
-  count(typeof body?.system === "string" ? body.system : "");
-  if (Array.isArray(body?.system)) for (const s of body.system) count(s?.text);
-  if (body?.input !== undefined) other += JSON.stringify(body.input).length;
-  return Math.ceil(cjk + other / 4);
+  if (fullWindow) {
+    for (const models of Object.values(state.contexts ?? {})) {
+      for (const info of Object.values(models ?? {})) if (info) info.samples = 0;
+    }
+  }
+  let changed = 0;
+  for (const { pid, model, seen, first, latest, limit, prompt } of observations.values()) {
+    state.contexts ??= {};
+    if (!Object.hasOwn(state.contexts, pid)) state.contexts[pid] = {};
+    const models = state.contexts[pid];
+    const cur = Object.hasOwn(models, model) ? models[model] : {};
+    // Old snapshots used the scan time. Rebase once on actual event time;
+    // a truncated or out-of-order replay must not resurrect an older limit.
+    if (cur.windowed && cur.updatedAt > latest) {
+      cur.samples = seen.size;
+      continue;
+    }
+    if (cur.limit !== limit || cur.updatedAt !== latest) changed++;
+    models[model] = {
+      ...cur, limit, prompt, windowed: true, samples: seen.size,
+      firstAt: cur.windowed ? Math.min(cur.firstAt ?? first, first) : first, updatedAt: latest,
+    };
+    if (cur.limit !== limit) delete models[model].writeFailed;
+  }
+  return changed;
 }
 
-// 学一行用量：400/413/422 + 拒绝报文可解析 → 记下该站该模型的上限。
 function learnContextRow(row, index, state) {
-  const status = Number(row?.status);
-  if (status !== 400 && status !== 413 && status !== 422) return false;
-  const parsed = parseContextRefusal(row?.err ?? row?.error ?? row?.message ?? "");
-  if (!parsed?.window) return false;
-  const pid = resolvePid(row?.observedProvider ?? row?.provider, index);
-  const model = row?.served ?? row?.model;
-  if (!pid || !model || String(model).startsWith("group/")) return false;
-  state.contexts ??= {};
-  state.contexts[pid] ??= {};
-  const cur = state.contexts[pid][model] ?? {};
-  const now = Date.now();
-  state.contexts[pid][model] = {
-    limit: parsed.window, prompt: parsed.prompt ?? null,
-    samples: (cur.samples ?? 0) + 1, firstAt: cur.firstAt ?? now, updatedAt: now,
-    written: cur.written ?? null,
-  };
-  return true;
-}
-
-function learnContexts(rows, index, state) {
-  let n = 0;
-  for (const r of rows ?? []) if (learnContextRow(r, index, state)) n++;
-  return n;
+  return learnContexts([row], index, state, false) > 0;
 }
 
 // 发送前压顶：onProvider 已知目标 provider，估输入，max_tokens + 输入超过学到的
@@ -925,21 +903,7 @@ function enforceContextBody(body, providerId, model, state, cfg) {
   if (!limits) return body;
   const key = limits[model] !== undefined ? model : (String(model).includes("/") ? String(model).split("/").pop() : null);
   const info = key ? limits[key] : null;
-  const limit = info?.limit;
-  if (!(limit > 0)) return body;
-  const c = cfg?.contexts ?? {};
-  const margin = Number.isFinite(Number(c.marginTokens)) ? Number(c.marginTokens) : 2048;
-  const floor = Number.isFinite(Number(c.minReplyTokens)) ? Number(c.minReplyTokens) : 1024;
-  const input = estimateInputTokens(body);
-  const room = Math.floor(limit - input - margin);
-  if (room < floor) return body; // 输入自己就吃满窗口，压了也没意义
-  let changed = false;
-  const out = { ...body };
-  for (const field of ["max_tokens", "max_completion_tokens"]) {
-    const asked = Number(out[field]);
-    if (Number.isFinite(asked) && asked > room) { out[field] = Math.max(floor, room); changed = true; }
-  }
-  return changed ? out : body;
+  return clampContext(body, info?.limit, cfg?.contexts)?.out ?? body;
 }
 
 // 回写：学到的上限 → magpie model context <pid>/<model> <n>。只在变化时写，

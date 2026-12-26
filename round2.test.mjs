@@ -210,19 +210,18 @@ case "$1 $2" in
   'group set') exit 1 ;;
   'provider a'|'provider b') printf 'Provider · 1x\\n' ;;
   'provider models')
-    if test "$3" = a && test "$4" = none; then
-      printf '{"providers":[{"id":"a","models":["m"],"noModels":true,"edited":"paused"}]}' > providers.json
-    elif test "$3" = a && test "$4" = m; then
-      printf '{"providers":[{"id":"a","models":["m"],"edited":"restored"}]}' > providers.json
-    else
-      exit 1
-    fi ;;
+    case "$3 $4" in
+      'a none') printf '{"providers":[{"id":"a","models":["m"],"noModels":true,"edited":"paused"},{"id":"b","models":["m"],"edited":"t0"}]}' > providers.json ;;
+      'a m') printf '{"providers":[{"id":"a","models":["m"],"edited":"restored"},{"id":"b","models":["m"],"edited":"t0"}]}' > providers.json ;;
+      'b none') printf '{"providers":[{"id":"a","models":["m"],"edited":"t0"},{"id":"b","models":["m"],"noModels":true,"edited":"paused"}]}' > providers.json ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac`;
 }
 
-test('invalid log window fails closed for expiring quota without scoring or hard priority', async t => {
-  const { dir, paths, calls } = await fixture(t, expiringScript(), {
+test('invalid log window does not newly pause expiring providers or write groups', async t => {
+  const { paths, calls } = await fixture(t, expiringScript(), {
     expiring: { hardPriority: true, stopRouting: true },
   });
   const now = Date.now();
@@ -230,9 +229,13 @@ test('invalid log window fails closed for expiring quota without scoring or hard
   await writeFile(paths.usage, '{broken}\n');
   await writeFile(paths.providers, JSON.stringify({ providers: [
     { id: 'a', models: ['m'], edited: 't0' },
+    { id: 'b', models: ['m'], edited: 't0' },
   ] }));
   await writeFile(paths.quotas, JSON.stringify({
     'a/x': { at: iso(now), quota: { provider: 'a', windows: [
+      { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
+    ] } },
+    'b/x': { at: iso(now), quota: { provider: 'b', windows: [
       { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
     ] } },
   }));
@@ -244,21 +247,47 @@ test('invalid log window fails closed for expiring quota without scoring or hard
   assert.deepEqual(report.failures, []);
   const log = await calls();
   assert.ok(!log.some(line => line.startsWith('group set')), 'no weight or order write on log failure');
-  assert.ok(log.includes('provider models a none'), 'unknown call cost pauses expiring provider');
+  assert.ok(!log.some(line => line.startsWith('provider models')), 'malformed log must not pause every expiring provider');
   const saved = JSON.parse(await readFile(paths.state, 'utf8'));
-  assert.equal(saved.tempQuotaPaused.a?.costUnknown, true);
-  assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, true);
+  assert.deepEqual(saved.tempQuotaPaused, {});
+  const providers = JSON.parse(await readFile(paths.providers, 'utf8')).providers;
+  assert.ok(providers.every(p => p.noModels !== true));
+});
 
-  // Once the log window is valid again, the unknown-cost pause is re-evaluated
-  // with normal first-run/no-history evidence and the provider is restored.
-  await writeFile(join(dir, 'route-tuner', 'config.json'), JSON.stringify({
-    enabled: true, pruneStale: false, addMissing: false, contexts: { writeBack: false },
+test('existing costUnknown pause is preserved while log window is invalid and restored after valid evidence', async t => {
+  const { paths, calls } = await fixture(t, expiringScript(), {
     expiring: { hardPriority: false, stopRouting: true },
+  });
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  await writeFile(paths.usage, '{broken}\n');
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'a', models: ['m'], noModels: true, edited: 'paused' },
+    { id: 'b', models: ['m'], edited: 't0' },
+  ] }));
+  await writeFile(paths.quotas, JSON.stringify({
+    'a/x': { at: iso(now), quota: { provider: 'a', windows: [
+      { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
+    ] } },
+    'b/x': { at: iso(now), quota: { provider: 'b', windows: [
+      { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
+    ] } },
   }));
+  const state = { tempQuotaPaused: {
+    a: { at: iso(now - 60000), available: 0.5, stopUsd: 0.3, saved: { models: ['m'] }, edited: 'paused', costUnknown: true },
+  } };
+  const first = await runOnce(paths, state);
+  assert.equal(first.skipReasons.incomplete, 1);
+  assert.ok(!(await calls()).some(line => line.startsWith('provider models')), 'no resume or new pause while log evidence is invalid');
+  assert.equal(state.tempQuotaPaused.a?.costUnknown, true);
+  assert.equal(state.tempQuotaPaused.b, undefined);
+
   await writeFile(paths.usage, '');
   const second = await runOnce(paths, state);
   assert.equal(second.skipReasons.incomplete, 0);
-  assert.ok((await calls()).some(line => line === 'provider models a m'), 'restores saved selection');
+  const log = await calls();
+  assert.ok(log.includes('provider models a m'), 'restores saved selection once valid evidence returns');
+  assert.ok(!log.includes('provider models b none'), 'valid empty first-run does not pause blindly');
   assert.deepEqual(state.tempQuotaPaused, {});
 });
 

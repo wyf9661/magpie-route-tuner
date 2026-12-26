@@ -213,5 +213,5 @@ esac
   assert.ok(!calls.some(line => line.startsWith('group set auto/g routing=weight')));
   const saved = JSON.parse(await readFile(stateFile, 'utf8'));
   assert.deepEqual(saved.lastReport.failures, [{ group: 'auto/g', phase: 'weight-conflict' }]);
-  assert.deepEqual(saved.applied['auto/g'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(saved.applied['auto/g'].weights, { 'a/m': 1, 'b/m': 1 });
 });

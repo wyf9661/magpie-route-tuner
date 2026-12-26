@@ -1047,7 +1047,11 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
         report.unchanged++;
         return;
       } else {
-        clearPending();
+        // Manual live weights changed since the last verified write. Preserve
+        // them (no write this round), but adopt the live routing/stays/weights
+        // as the new baseline so the next round re-evaluates instead of
+        // repeating the same conflict forever.
+        adoptLive(live.stays);
         throw new Error("live weights differ from the last verified write");
       }
     } else {
@@ -1402,15 +1406,13 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       const pid = e.providerId;
       if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
       const threshold = e.stopUsd ?? stopUsd;
-      const unknown = e.costKnown === false;
-      // Fail closed when the usage log window is invalid: call cost is unknown,
-      // so an active temp-quota provider cannot be proven to afford one call.
-      // A valid empty/first-run window still reports costKnown=true with the
-      // normal STOP_FLOOR threshold and does not pause blindly.
-      const depletedByQuota = unknown
-        ? Number.isFinite(e.available)
-        : Number.isFinite(e.available) && e.available < threshold;
-      if (!depletedByQuota) continue;
+      // An invalid usage window leaves one-call cost unknown. Unknown cost is
+      // not evidence for a new pause: existing `costUnknown` pause records are
+      // kept by the resume loop until valid cost evidence returns, and
+      // providers without a pause record keep routing under their current
+      // selection instead of being paused broadly.
+      if (e.costKnown === false) continue;
+      if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
       if (state.tempQuotaPaused[pid]) continue;
       const cur = providerOf(pid);
       // 记录不在不等于站不在：插件 provider 没选过模型就不留记录，但它在组里照常被路由
@@ -1428,9 +1430,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         continue;
       }
       delete state.tempQuotaSkipped[pid];
-      const whyPause = unknown
-        ? `日志窗口不可用，单次调用成本未知（临时额度 $${e.available}）`
-        : `临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}`;
+      const whyPause = `临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}`;
       if (cfg.dryRun) {
         result.paused.push(pid);
         log(`[dry-run] ${whyPause}：magpie provider models ${pid} none（保持启用，仅不路由）`);
@@ -1444,7 +1444,6 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       // 先落记录再发命令：命令可能在 magpie Save 之后失败（例如 joinPicks 写设置失败），
       // 先把所有权记下来，才不会留下永久 Select none 却没人还原。
       const record = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: cur?.edited ?? null };
-      if (unknown) record.costUnknown = true;
       state.tempQuotaPaused[pid] = record;
       changed = true;
       await persist();
@@ -1694,15 +1693,15 @@ async function runOnce(paths, state, options = {}) {
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
   // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
   // 「一次调用」就停，不留到 0 去扣永久额度。日志窗口不可用时单次成本未知：
-  // 本轮明确标记成本未知，不对任何条目做置顶（临期保障按成本判断），临时额度暂停
-  // 按 fail-closed 处理（见 reconcileTempQuotaPause）；有效的空日志/首轮无历史
-  // 仍走已知成本 0 → STOP_FLOOR，不因缺历史而盲停。
+  // 本轮明确标记成本未知并跳过打分/权重/置顶，但不据此新暂停任何临时额度站；
+  // 已有的 costUnknown 暂停记录由 reconcileTempQuotaPause 保留，直到有效日志
+  // 回来重新算出真实成本阈值再判断恢复；有效的空日志/首轮无历史仍走已知成本 0
+  // → STOP_FLOOR，不因缺历史而盲停。
   const stopUsdCfg = Number(cfg.expiring?.stopUsd ?? 0.3);
   for (const e of expiring) {
     e.costKnown = !logFailure;
     if (logFailure) {
       e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, stopUsdCfg) : 0;
-      if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0;
     } else {
       e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1)) : 0;
       // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。

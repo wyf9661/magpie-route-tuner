@@ -43,7 +43,7 @@ case "$1 $2" in
       printf 'routing weight\\nstays turn\\nmodels 1 b/m  B\\n       2 a/m  A\\n'
     fi ;;
   'group auto/conflict')
-    if test -f reverted; then
+    if test -f reverted || test -f conflicted; then
       printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n'
     else
       printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 1\\n       2 b/m  B · weight 1\\n'
@@ -117,24 +117,28 @@ test('an extra live member or a live weight edit blocks a stale intent', async t
   const report = await runOnce(paths, { applied: structuredClone(applied) });
   assert.doesNotMatch(await calls(), /group set/);
   assert.deepEqual(report.failures.map(x => x.group), ['auto/extra', 'auto/default']);
-  assert.deepEqual(JSON.parse(await readFile(paths.state, 'utf8')).applied, applied);
+  const saved = JSON.parse(await readFile(paths.state, 'utf8'));
+  assert.deepEqual(saved.applied['auto/default'].weights, { 'a/m': 7, 'b/m': 8 });
+  assert.equal(saved.applied['auto/extra'], undefined);
 });
 
-test('an applied/live conflict blocks only that round and re-verifies from live', async t => {
+test('an applied/live conflict blocks one round, adopts live baseline, and re-evaluates next round', async t => {
   const { dir, paths, calls } = await fixture(t, ['Conflict  auto/conflict  weight · stays turn a/m · b/m']);
   const state = { applied: { 'auto/conflict': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } } };
   const first = await runOnce(paths, state);
   assert.deepEqual(first.failures, [{ group: 'auto/conflict', phase: 'weight-conflict' }]);
   assert.doesNotMatch(await calls(), /group set auto\/conflict/);
-  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 1, 'b/m': 1 });
   const second = await runOnce(paths, state);
-  assert.deepEqual(second.failures, [{ group: 'auto/conflict', phase: 'weight-conflict' }]);
+  assert.deepEqual(second.failures, []);
+  assert.equal(second.tuned, 1);
+  assert.match(await calls(), /group set auto\/conflict routing=weight stays=turn weight=a\/m=8,b\/m=8/);
   assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
   await writeFile(join(dir, 'reverted'), '');
   const third = await runOnce(paths, state);
   assert.deepEqual(third.failures, []);
   assert.equal(third.unchanged, 1);
-  assert.doesNotMatch(await calls(), /group set auto\/conflict/);
+  assert.equal((await calls()).match(/group set auto\/conflict/g)?.length, 1);
 });
 
 test('a stale applied after an unrecorded write is adopted without rewriting', async t => {
@@ -279,7 +283,7 @@ test('when live differs from a pending write, block only that round and re-evalu
   await writeFile(join(dir, 'pending-manual'), '');
   const second = await runOnce(paths, state);
   assert.deepEqual(second.failures, [{ group: 'auto/pending', phase: 'weight-conflict' }]);
-  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 10, 'b/m': 10 });
   assert.equal(state.pendingWeights?.['auto/pending'], undefined);
   assert.equal((await calls()).match(/group set auto\/pending/g)?.length, 1);
 

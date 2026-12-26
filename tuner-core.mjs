@@ -950,7 +950,8 @@ function applyGroup(cliId, routing, weights, stays) {
 }
 
 const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-const validGroupLive = live => GROUP_ROUTINGS.has(live.routing) && Boolean(live.stays)
+const PLUGIN_ROUTING_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const validGroupLive = live => (GROUP_ROUTINGS.has(live.routing) || PLUGIN_ROUTING_RE.test(live.routing)) && Boolean(live.stays)
   && live.members.every(m => MEMBER_RE.test(m)) && new Set(live.members).size === live.members.length;
 const readGroup = async id => parseGroupLive(await runMagpie(["group", id], 30000));
 
@@ -1147,7 +1148,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
     let phase = "patterns-read";
     try {
       const before = await readGroup(id);
-      if (!validGroupLive(before) || before.routing === "manual") throw new Error("incomplete or manual group");
+      if (!validGroupLive(before)) throw new Error("incomplete group");
       if (patterns.some(p => !isPatternText(p))) throw new Error("invalid pattern declaration");
       const remove = before.patterns.filter(p => !patterns.includes(p));
       const add = patterns.filter(p => !before.patterns.includes(p));
@@ -1499,6 +1500,23 @@ function resolveExpiringProviders(expiring, index) {
 
 export { collectLogWindow };
 
+async function applyContextRound(state, signals, index, cfg, now, log, dryRun) {
+  if (cfg.contexts.enabled === false || cfg.contexts.learn === false) return false;
+  const learned = learnContexts(signals, index, state);
+  const forgetMs = (cfg.contexts.forgetDays ?? 60) * 86_400_000;
+  for (const models of Object.values(state.contexts ?? {})) {
+    for (const [model, info] of Object.entries(models)) {
+      if (now - (info?.updatedAt ?? 0) > forgetMs) delete models[model];
+    }
+  }
+  if (learned) log(`context: updated ${learned} provider/model windows`);
+  if (!dryRun) {
+    const written = await writeContextsBack(state, cfg, log);
+    if (written.length) log(`context: wrote ${written.join(", ")}`);
+  }
+  return true;
+}
+
 async function runOnce(paths, state, options = {}) {
   const raw = Object.hasOwn(options, "raw") ? options.raw : await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
@@ -1514,6 +1532,13 @@ async function runOnce(paths, state, options = {}) {
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
   const weightedRefs = new Set(groups.map((g) => g.cliId));
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
+  if (!groups.length) {
+    log("没解析到任何组");
+    if (options.contexts && await applyContextRound(workingState, signals, index, cfg, now, log, dryRun) && !dryRun) {
+      await writeJsonAtomic(paths.state, workingState);
+    }
+    return "no-groups";
+  }
   const byGroup = new Map();
   for (const row of signals) {
     if (!row.initialChoice) continue;
@@ -1677,20 +1702,7 @@ async function runOnce(paths, state, options = {}) {
     await applyGroupIntent(group, intent, cfg, workingState, report, now);
   }
 
-  if (options.contexts && cfg.contexts.enabled !== false && cfg.contexts.learn !== false) {
-    const learned = learnContexts(signals, index, workingState);
-    const forgetMs = (cfg.contexts.forgetDays ?? 60) * 86_400_000;
-    for (const models of Object.values(workingState.contexts ?? {})) {
-      for (const [model, info] of Object.entries(models)) {
-        if (now - (info?.updatedAt ?? 0) > forgetMs) delete models[model];
-      }
-    }
-    if (learned) log(`context: updated ${learned} provider/model windows`);
-  }
-  if (options.contexts && !dryRun && cfg.contexts.enabled !== false && cfg.contexts.learn !== false) {
-    const written = await writeContextsBack(workingState, cfg, log);
-    if (written.length) log(`context: wrote ${written.join(", ")}`);
-  }
+  if (options.contexts) await applyContextRound(workingState, signals, index, cfg, now, log, dryRun);
   workingState.lastRunAt = new Date(now).toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);

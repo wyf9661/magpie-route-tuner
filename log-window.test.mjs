@@ -28,3 +28,18 @@ test("invalid complete records are not mistaken for an empty evidence window", a
   await writeFile(paths.usage, "{broken}\n");
   await assert.rejects(() => core.collectLogWindow(paths, 24), /invalid log record/);
 });
+
+test("log snapshot retains first_text_ms for scoring latency evidence", async t => {
+  const root = await mkdtemp(join(tmpdir(), "rt-window-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = core.pathsOf(root);
+  const now = Date.parse("2026-12-25T00:00:00Z");
+  await writeFile(paths.usage, JSON.stringify({
+    t: new Date(now - 1000).toISOString(),
+    provider: "a", model: "m", status: 200, first_text_ms: 321, unused: "drop",
+  }) + "\n");
+  const snapshot = await core.collectLogWindow(paths, 24, now);
+  assert.equal(snapshot.usageRows.length, 1);
+  assert.equal(snapshot.usageRows[0].first_text_ms, 321);
+  assert.equal(snapshot.usageRows[0].unused, undefined);
+});

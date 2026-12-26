@@ -432,3 +432,23 @@ test('parseGroupsCli keeps space-containing patterns and cleans magpie/ prefixes
   assert.deepEqual(g.members, ['a/m']);
   assert.deepEqual(g.patterns, ['re:^relay/GPT-6 Sol.*', 'free:a b*']);
 });
+
+test('parseGroupLive parses decimal weights without truncating them', () => {
+  const live = __test.parseGroupLive(`  deepseek  auto/deepseek
+  routing   weight
+  stays     turn
+  models    1 relay/GPT-6 Sol  Relay · weight 8.5
+            2 caic-metapi/deepseek-v4.1-flash  CAIC · weight 12.25 · by pattern
+            3 foo/bar  Foo · weight 1.5
+`);
+  assert.deepEqual(live.members, [
+    'relay/GPT-6 Sol',
+    'caic-metapi/deepseek-v4.1-flash',
+    'foo/bar',
+  ]);
+  assert.deepEqual(live.weights, {
+    'relay/GPT-6 Sol': 8.5,
+    'caic-metapi/deepseek-v4.1-flash': 12.25,
+    'foo/bar': 1.5,
+  });
+});

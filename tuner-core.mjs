@@ -302,8 +302,11 @@ function parseGroupLive(text) {
       members.push(id);
       if (/ · by pattern\s*$/i.test(line)) matched.push(id);
       if (/\bnot served\b|now, skipped/i.test(line.split(/\s{2,}/).at(-1))) unavailable.add(id);
-      const weight = line.match(/\bweight\s+(\d+)\b/i);
-      if (weight) weights[id] = Number(weight[1]);
+      const weight = line.match(/\bweight\s+(\d+(?:\.\d+)?)(?![\d.])/i);
+      if (weight) {
+        const value = Number(weight[1]);
+        if (Number.isFinite(value)) weights[id] = value;
+      }
     }
   }
   return { routing, stays, weights, members, matched, unavailable, namedMembers: members.filter((m) => !matched.includes(m)), patterns };
@@ -1006,43 +1009,69 @@ function groupIntent(g, weights, stays) {
 async function applyGroupIntent(g, intent, cfg, state, report, now) {
   const id = g.cliId;
   const { routing, stays, weights } = intent;
+  const clearPending = () => {
+    if (!state.pendingWeights || !Object.hasOwn(state.pendingWeights, id)) return;
+    delete state.pendingWeights[id];
+    if (!Object.keys(state.pendingWeights).length) delete state.pendingWeights;
+  };
   let phase = `${routing}-read`;
   try {
     const live = await readGroup(id);
+    const adoptLive = (verifiedStays) => {
+      const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
+      delete state.overrides[id];
+      clearPending();
+      state.applied[id] = { routing: "weight", stays: verifiedStays, weights: liveWeights, at: new Date(now).toISOString() };
+    };
     phase = `${routing}-conflict`;
     if (!agreesWithCensus(g, live)) throw new Error("live routing, stays, members or patterns differ from census");
-    const prev = state.applied[id];
+    let prev = state.applied[id];
     const matchingWeights = (candidate, tol) => Object.entries(candidate ?? {}).every(([m, w]) => {
       const got = live.weights[m] ?? 1;
       return Math.min(got, w) < cfg.minWeight ? got === w : Math.abs(got - w) <= tol;
     });
     if (prev?.routing === "weight" && live.routing === "weight" && !matchingWeights(prev.weights, 0)) {
-      // Live weights changed outside the last verified write. If they already
-      // match this round's intent (a previous write landed before its readback
-      // failed), adopt them. Otherwise block only this round so manual changes
-      // stay untouched; the next round re-reads live and re-verifies.
-      if (routing === "weight" && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
-        const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
-        delete state.overrides[id];
-        state.applied[id] = { routing, stays, weights: liveWeights, at: new Date(now).toISOString() };
+      // Live weights changed outside the last verified write. If a previous
+      // write landed before its readback failed, adopt that intended live state
+      // as verified before judging this round. If live instead matches this
+      // round's intent, adopt it as well. Otherwise preserve manual changes by
+      // blocking only this round; later rounds re-read live and re-evaluate.
+      const pending = state.pendingWeights?.[id];
+      const pendingMatch = routing === "weight" && pending?.routing === "weight"
+        && live.stays === pending.stays && matchingWeights(pending.weights, 0);
+      if (pendingMatch) {
+        adoptLive(pending.stays);
+        prev = state.applied[id];
+      } else if (routing === "weight" && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
+        adoptLive(stays);
         report.unchanged++;
         return;
+      } else {
+        clearPending();
+        throw new Error("live weights differ from the last verified write");
       }
-      throw new Error("live weights differ from the last verified write");
+    } else {
+      clearPending();
     }
     if (routing === "weight" && live.routing === routing && live.stays === stays && matchingWeights(weights, 0)) {
       report.unchanged++;
       delete state.overrides[id];
+      clearPending();
       return;
     }
     if (routing === "weight" && prev?.routing === routing && prev.stays === stays
       && live.routing === routing && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
       report.unchanged++;
       delete state.overrides[id];
+      clearPending();
       return;
     }
     if (!cfg.dryRun) {
       phase = `${routing}-write`;
+      if (routing === "weight") {
+        state.pendingWeights ??= {};
+        state.pendingWeights[id] = { routing, stays, weights, at: new Date(now).toISOString() };
+      }
       await applyGroup(id, routing, weights, null, stays);
       phase = `${routing}-readback`;
       const saved = await readGroup(id);
@@ -1052,6 +1081,7 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
       }
       if (routing === "weight") {
         delete state.overrides[id];
+        clearPending();
         state.applied[id] = { routing, stays, weights, at: new Date(now).toISOString() };
       }
     }
@@ -1372,7 +1402,15 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       const pid = e.providerId;
       if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
       const threshold = e.stopUsd ?? stopUsd;
-      if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
+      const unknown = e.costKnown === false;
+      // Fail closed when the usage log window is invalid: call cost is unknown,
+      // so an active temp-quota provider cannot be proven to afford one call.
+      // A valid empty/first-run window still reports costKnown=true with the
+      // normal STOP_FLOOR threshold and does not pause blindly.
+      const depletedByQuota = unknown
+        ? Number.isFinite(e.available)
+        : Number.isFinite(e.available) && e.available < threshold;
+      if (!depletedByQuota) continue;
       if (state.tempQuotaPaused[pid]) continue;
       const cur = providerOf(pid);
       // 记录不在不等于站不在：插件 provider 没选过模型就不留记录，但它在组里照常被路由
@@ -1390,9 +1428,12 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         continue;
       }
       delete state.tempQuotaSkipped[pid];
+      const whyPause = unknown
+        ? `日志窗口不可用，单次调用成本未知（临时额度 $${e.available}）`
+        : `临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}`;
       if (cfg.dryRun) {
         result.paused.push(pid);
-        log(`[dry-run] 临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：magpie provider models ${pid} none（保持启用，仅不路由）`);
+        log(`[dry-run] ${whyPause}：magpie provider models ${pid} none（保持启用，仅不路由）`);
         continue;
       }
       const saved = {
@@ -1402,7 +1443,9 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       };
       // 先落记录再发命令：命令可能在 magpie Save 之后失败（例如 joinPicks 写设置失败），
       // 先把所有权记下来，才不会留下永久 Select none 却没人还原。
-      state.tempQuotaPaused[pid] = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: cur?.edited ?? null };
+      const record = { at: new Date().toISOString(), available: e.available, stopUsd: threshold, saved, edited: cur?.edited ?? null };
+      if (unknown) record.costUnknown = true;
+      state.tempQuotaPaused[pid] = record;
       changed = true;
       await persist();
       let cliErr = null;
@@ -1418,7 +1461,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         state.tempQuotaPaused[pid].edited = after.edited ?? state.tempQuotaPaused[pid].edited;
         changed = true; await persist();
         result.paused.push(pid);
-        log(`临时额度 $${e.available} < 一次调用 $${threshold.toFixed(4)}：${pid} 暂停路由（供应商保持启用，模型仅看用量）`);
+        log(`${whyPause}：${pid} 暂停路由（供应商保持启用，模型仅看用量）`);
       } else {
         delete state.tempQuotaPaused[pid]; changed = true; await persist();
         log?.(`暂停路由 ${pid} 未生效${cliErr ? "（命令失败）" : ""}：noModels 未置上，回滚记录`);
@@ -1526,6 +1569,15 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     else {
       const parsed = await freshTempQuota(pid);
       if (!parsed) continue; // 还没读到新的临时额度读数，等下一轮
+      if (recorded.costUnknown) {
+        const current = (expiring ?? []).find((e) => e?.providerId === pid);
+        if (current?.costKnown === false) continue; // 日志证据仍不可用，继续 fail-closed
+        if (Number.isFinite(current?.stopUsd)) {
+          recorded.stopUsd = current.stopUsd;
+          delete recorded.costUnknown;
+          changed = true;
+        }
+      }
       const threshold = recorded.stopUsd ?? stopUsd;
       if (!(Number.isFinite(parsed.available) && parsed.available >= threshold)) continue;
       why = `临时额度 $${parsed.available} 已恢复`;
@@ -1641,12 +1693,21 @@ async function runOnce(paths, state, options = {}) {
   resolveExpiringProviders(expiring, index);
   const rates = await loadRates(paths, workingState, cfg, groupProviders);
   // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
-  // 「一次调用」就停，不留到 0 去扣永久额度。
+  // 「一次调用」就停，不留到 0 去扣永久额度。日志窗口不可用时单次成本未知：
+  // 本轮明确标记成本未知，不对任何条目做置顶（临期保障按成本判断），临时额度暂停
+  // 按 fail-closed 处理（见 reconcileTempQuotaPause）；有效的空日志/首轮无历史
+  // 仍走已知成本 0 → STOP_FLOOR，不因缺历史而盲停。
   const stopUsdCfg = Number(cfg.expiring?.stopUsd ?? 0.3);
   for (const e of expiring) {
-    e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1)) : 0;
-    // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。
-    if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
+    e.costKnown = !logFailure;
+    if (logFailure) {
+      e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, stopUsdCfg) : 0;
+      if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0;
+    } else {
+      e.stopUsd = stopUsdCfg > 0 ? Math.max(STOP_FLOOR, estimateCallCost(usageRows, e.providerId, rates.get(e.providerId) ?? 1)) : 0;
+      // 「不够一次调用」按每个站自己的单次成本判，而不是全局 stopUsd（默认 0.3）。
+      if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
+    }
   }
   await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders);
 
@@ -1745,10 +1806,11 @@ async function runOnce(paths, state, options = {}) {
     }
 
     // 临期硬保障：把快到期的站置顶，走 order。pattern 组跳过：order 写 `models=`
-    // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。
-    const hard = cfg.expiring.hardPriority && !isPatternGroup
+    // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。日志窗口
+    // 不可用时单次成本未知，本轮不按未知成本置顶任何站。
+    const hard = cfg.expiring.hardPriority && !isPatternGroup && !logFailure
       ? expiring
-        .filter((e) => e.usd >= cfg.expiring.minUsd && !e.depleted && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
+        .filter((e) => e.costKnown !== false && e.usd >= cfg.expiring.minUsd && !e.depleted && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
         .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid))
       : [];

@@ -200,3 +200,87 @@ esac`);
   assert.deepEqual(report.failures, [{ group: 'auto/plain', phase: 'managed-precondition' }]);
   assert.doesNotMatch((await calls()).join('\n'), /group set/);
 });
+
+function expiringScript() {
+  return `
+case "$1 $2" in
+  'groups ') printf 'Exp  auto/exp  weight · stays turn a/m · b/m\\n' ;;
+  'group auto/exp')
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n' ;;
+  'group set') exit 1 ;;
+  'provider a'|'provider b') printf 'Provider · 1x\\n' ;;
+  'provider models')
+    if test "$3" = a && test "$4" = none; then
+      printf '{"providers":[{"id":"a","models":["m"],"noModels":true,"edited":"paused"}]}' > providers.json
+    elif test "$3" = a && test "$4" = m; then
+      printf '{"providers":[{"id":"a","models":["m"],"edited":"restored"}]}' > providers.json
+    else
+      exit 1
+    fi ;;
+  *) exit 1 ;;
+esac`;
+}
+
+test('invalid log window fails closed for expiring quota without scoring or hard priority', async t => {
+  const { dir, paths, calls } = await fixture(t, expiringScript(), {
+    expiring: { hardPriority: true, stopRouting: true },
+  });
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  await writeFile(paths.usage, '{broken}\n');
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'a', models: ['m'], edited: 't0' },
+  ] }));
+  await writeFile(paths.quotas, JSON.stringify({
+    'a/x': { at: iso(now), quota: { provider: 'a', windows: [
+      { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
+    ] } },
+  }));
+  const state = {};
+  const report = await runOnce(paths, state);
+  assert.equal(report.overridden, 0);
+  assert.equal(report.tuned, 0);
+  assert.equal(report.skipReasons.incomplete, 1);
+  assert.deepEqual(report.failures, []);
+  const log = await calls();
+  assert.ok(!log.some(line => line.startsWith('group set')), 'no weight or order write on log failure');
+  assert.ok(log.includes('provider models a none'), 'unknown call cost pauses expiring provider');
+  const saved = JSON.parse(await readFile(paths.state, 'utf8'));
+  assert.equal(saved.tempQuotaPaused.a?.costUnknown, true);
+  assert.equal(JSON.parse(await readFile(paths.providers, 'utf8')).providers[0].noModels, true);
+
+  // Once the log window is valid again, the unknown-cost pause is re-evaluated
+  // with normal first-run/no-history evidence and the provider is restored.
+  await writeFile(join(dir, 'route-tuner', 'config.json'), JSON.stringify({
+    enabled: true, pruneStale: false, addMissing: false, contexts: { writeBack: false },
+    expiring: { hardPriority: false, stopRouting: true },
+  }));
+  await writeFile(paths.usage, '');
+  const second = await runOnce(paths, state);
+  assert.equal(second.skipReasons.incomplete, 0);
+  assert.ok((await calls()).some(line => line === 'provider models a m'), 'restores saved selection');
+  assert.deepEqual(state.tempQuotaPaused, {});
+});
+
+test('valid empty first-run log window does not pause an expiring provider blindly', async t => {
+  const { paths, calls } = await fixture(t, expiringScript(), {
+    expiring: { hardPriority: false, stopRouting: true },
+  });
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  await writeFile(paths.usage, '');
+  await writeFile(paths.providers, JSON.stringify({ providers: [
+    { id: 'a', models: ['m'], edited: 't0' },
+  ] }));
+  await writeFile(paths.quotas, JSON.stringify({
+    'a/x': { at: iso(now), quota: { provider: 'a', windows: [
+      { name: '临时额度', display: '$0.50', resetsAt: iso(now + 3600000) },
+    ] } },
+  }));
+  const state = {};
+  const report = await runOnce(paths, state);
+  assert.equal(report.failures.length, 0);
+  const log = await calls();
+  assert.ok(!log.includes('provider models a none'), 'valid no-history cost floor must not pause');
+  assert.deepEqual(state.tempQuotaPaused, {});
+});

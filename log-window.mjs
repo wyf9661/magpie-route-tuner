@@ -6,7 +6,7 @@ const MAX_BYTES = 256 * MiB;
 const MAX_RECORD = 4 * MiB;
 const MAX_ROWS = 100_000;
 const MAX_FILES = 32;
-const USAGE_FIELDS = "t provider host model served kind status route_id rid err error message in out cache_read cache_write ms ttft_ms flow_ms effort credits observedProvider".split(" ");
+const USAGE_FIELDS = "t provider host model served kind status route_id rid err error message in out cache_read cache_write ms ttft_ms first_text_ms flow_ms effort credits observedProvider".split(" ");
 const TRACE_FIELDS = "id time group tries affinity ms ttft".split(" ");
 
 function project(row, fields) {

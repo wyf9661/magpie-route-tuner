@@ -33,6 +33,8 @@ case "$1 $2" in
       auto/conflict) : > conflicted ;;
       auto/mixed) : > mixed ;;
       auto/order-extra) : > ordered ;;
+      auto/pending)
+        if test -f stage1; then : > stage2; else : > stage1; fi ;;
     esac ;;
   'group auto/bad'|'group auto/reject'|'group auto/pin')
     if test "$2" = auto/pin && test -f pinned; then
@@ -60,6 +62,21 @@ case "$1 $2" in
     fi ;;
   'group auto/patorder')
     printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n  patterns  a/*  1 model\\n' ;;
+  'group auto/pending')
+    if test -f pending-manual; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 10\\n       2 b/m  B · weight 10\\n'
+    elif test -f stage2; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 32\\n       2 b/m  B · weight 32\\n'
+    elif test -f stage1; then
+      if test -f readback-failed; then
+        printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 24\\n       2 b/m  B · weight 24\\n'
+      else
+        : > readback-failed
+        exit 1
+      fi
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n'
+    fi ;;
   'group auto/default') printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 7\\n       2 b/m  B · weight 8\\n' ;;
   'group auto/extra') printf 'routing weight\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n' ;;
   'group auto/manual') printf 'routing manual\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n' ;;
@@ -209,6 +226,69 @@ test('a readback mismatch does not commit applied or clear the recovery record',
   const saved = JSON.parse(await readFile(paths.state, 'utf8'));
   assert.deepEqual(saved.overrides, overrides);
   assert.deepEqual(saved.applied, {});
+});
+
+async function healthyUsage(paths) {
+  const now = Date.now();
+  const rows = [];
+  for (const provider of ['a', 'b']) {
+    for (let i = 0; i < 3; i++) {
+      rows.push({
+        t: new Date(now - i * 1000).toISOString(), route_id: `${provider}${i}`,
+        provider, model: 'm', status: 200, in: 100, out: 100,
+        ttft_ms: 100, first_text_ms: 100, ms: 200,
+      });
+    }
+  }
+  await writeFile(paths.usage, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+
+const writeConfig = (paths, cfg = {}) => writeFile(paths.config, JSON.stringify({
+  enabled: true, addMissing: false, pruneStale: false, ...cfg,
+}));
+
+test('a transient readback failure records intended weights and adopts matching live state', async t => {
+  const { paths, calls } = await fixture(t, ['Pending  auto/pending  weight · stays turn a/m · b/m'], { maxRatio: 3 });
+  await healthyUsage(paths);
+  const state = { applied: { 'auto/pending': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } } };
+  const first = await runOnce(paths, state);
+  assert.deepEqual(first.failures, [{ group: 'auto/pending', phase: 'weight-readback' }]);
+  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(state.pendingWeights?.['auto/pending']?.weights, { 'a/m': 24, 'b/m': 24 });
+  assert.match(await calls(), /weight=a\/m=24,b\/m=24/);
+
+  await writeConfig(paths, { maxRatio: 4 });
+  const second = await runOnce(paths, state);
+  assert.deepEqual(second.failures, []);
+  assert.equal(second.tuned, 1);
+  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 32, 'b/m': 32 });
+  assert.equal(state.pendingWeights?.['auto/pending'], undefined);
+  const log = await calls();
+  assert.match(log, /weight=a\/m=24,b\/m=24/);
+  assert.match(log, /weight=a\/m=32,b\/m=32/);
+});
+
+test('when live differs from a pending write, block only that round and re-evaluate later', async t => {
+  const { dir, paths, calls } = await fixture(t, ['Pending  auto/pending  weight · stays turn a/m · b/m'], { maxRatio: 3 });
+  await healthyUsage(paths);
+  const state = { applied: { 'auto/pending': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } } };
+  const first = await runOnce(paths, state);
+  assert.deepEqual(first.failures, [{ group: 'auto/pending', phase: 'weight-readback' }]);
+  assert.deepEqual(state.pendingWeights?.['auto/pending']?.weights, { 'a/m': 24, 'b/m': 24 });
+
+  await writeFile(join(dir, 'pending-manual'), '');
+  const second = await runOnce(paths, state);
+  assert.deepEqual(second.failures, [{ group: 'auto/pending', phase: 'weight-conflict' }]);
+  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.equal(state.pendingWeights?.['auto/pending'], undefined);
+  assert.equal((await calls()).match(/group set auto\/pending/g)?.length, 1);
+
+  await rm(join(dir, 'pending-manual'));
+  const third = await runOnce(paths, state);
+  assert.deepEqual(third.failures, []);
+  assert.equal(third.unchanged, 1);
+  assert.deepEqual(state.applied['auto/pending'].weights, { 'a/m': 24, 'b/m': 24 });
+  assert.equal((await calls()).match(/group set auto\/pending/g)?.length, 1);
 });
 
 test('dry run leaves the input state and group configuration untouched', async t => {

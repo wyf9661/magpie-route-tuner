@@ -96,7 +96,10 @@ async function tick() {
     stateCache = state;
     await publishSnapshot(state);
     if (report && typeof report === "object" && cfg.dryRun !== true) {
-      await reconcileManaged(paths, cfg, log, report.failures.map(f => f.group));
+      // Tuning failures (weight/order/membership) are scoped to that group's
+      // round; managed reconciliation has its own pre-read and readback and
+      // must not be blocked by an unrelated weight failure.
+      await reconcileManaged(paths, cfg, log);
     }
   } catch (e) {
     log("tick 失败:", e?.message ?? e);

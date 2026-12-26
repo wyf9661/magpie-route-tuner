@@ -402,3 +402,33 @@ test('usageStats and config use one 24h half-life, including invalid overrides',
   }
   assert.ok(Math.abs(mass(__test.withDefaults({ halfLifeHours: 6 }).halfLifeHours) - 0.0625) < 0.0001);
 });
+
+test('parseGroupLive keeps space-containing patterns and cleans magpie/ prefixes', () => {
+  const live = __test.parseGroupLive(`  deepseek  auto/deepseek
+  routing   weight
+  stays     turn
+  models    1 relay/GPT-6 Sol  Relay · weight 8
+  patterns  re:^relay/GPT-6 Sol.*  1 model
+            free:magpie/relay/GPT-6 Sol*  2 models
+            magpie/re:^x/y .*  matches nothing now
+            2 foo/bar*  1 model
+`);
+  assert.deepEqual(live.members, ['relay/GPT-6 Sol']);
+  assert.deepEqual(live.patterns, [
+    're:^relay/GPT-6 Sol.*',
+    'free:relay/GPT-6 Sol*',
+    're:^x/y .*',
+    '2 foo/bar*',
+  ]);
+  assert.equal(__test.cleanPattern('magpie/re:^a b.*'), 're:^a b.*');
+  assert.equal(__test.cleanPattern('free:magpie/a b*'), 'free:a b*');
+  assert.equal(__test.cleanPattern('magpie/free:magpie/a b*'), 'free:a b*');
+  assert.equal(__test.cleanPattern('not-a-pattern'), null);
+  assert.equal(__test.cleanPattern('  '), '');
+});
+
+test('parseGroupsCli keeps space-containing patterns and cleans magpie/ prefixes', () => {
+  const [g] = __test.parseGroupsCli('  x  auto/g  weight  a/m · re:^relay/GPT-6 Sol.* (2) · magpie/free:a b* (1)');
+  assert.deepEqual(g.members, ['a/m']);
+  assert.deepEqual(g.patterns, ['re:^relay/GPT-6 Sol.*', 'free:a b*']);
+});

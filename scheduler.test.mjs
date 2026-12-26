@@ -30,6 +30,9 @@ case "$1 $2" in
       auto/reject) exit 1 ;;
       auto/pin) : > pinned ;;
       auto/good) : > weighted ;;
+      auto/conflict) : > conflicted ;;
+      auto/mixed) : > mixed ;;
+      auto/order-extra) : > ordered ;;
     esac ;;
   'group auto/bad'|'group auto/reject'|'group auto/pin')
     if test "$2" = auto/pin && test -f pinned; then
@@ -37,6 +40,26 @@ case "$1 $2" in
     else
       printf 'routing weight\\nstays turn\\nmodels 1 b/m  B\\n       2 a/m  A\\n'
     fi ;;
+  'group auto/conflict')
+    if test -f reverted; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 1\\n       2 b/m  B · weight 1\\n'
+    fi ;;
+  'group auto/mixed')
+    if test -f mixed; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B · weight 8\\n'
+    else
+      printf 'routing smart\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n'
+    fi ;;
+  'group auto/order-extra')
+    if test -f ordered; then
+      printf 'routing order\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 b/m  B\\n       2 c/m  C\\n       3 a/m  A\\n'
+    fi ;;
+  'group auto/patorder')
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n  patterns  a/*  1 model\\n' ;;
   'group auto/default') printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 7\\n       2 b/m  B · weight 8\\n' ;;
   'group auto/extra') printf 'routing weight\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n' ;;
   'group auto/manual') printf 'routing manual\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n' ;;
@@ -52,7 +75,7 @@ case "$1 $2" in
 esac
 `, { mode: 0o700 });
   process.env.MAGPIE_BIN = bin;
-  return { paths, calls: () => readFile(join(dir, 'calls'), 'utf8') };
+  return { dir, paths, calls: () => readFile(join(dir, 'calls'), 'utf8') };
 }
 
 test('a failed group read or a manual change must never fall through to a write', async t => {
@@ -80,14 +103,73 @@ test('an extra live member or a live weight edit blocks a stale intent', async t
   assert.deepEqual(JSON.parse(await readFile(paths.state, 'utf8')).applied, applied);
 });
 
-test('an order intent does not rewrite membership without a host precondition', async t => {
-  const { paths, calls } = await fixture(t, ['Pin  auto/pin  weight · stays turn b/m · a/m'], { expiring: {
+test('an applied/live conflict blocks only that round and re-verifies from live', async t => {
+  const { dir, paths, calls } = await fixture(t, ['Conflict  auto/conflict  weight · stays turn a/m · b/m']);
+  const state = { applied: { 'auto/conflict': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } } };
+  const first = await runOnce(paths, state);
+  assert.deepEqual(first.failures, [{ group: 'auto/conflict', phase: 'weight-conflict' }]);
+  assert.doesNotMatch(await calls(), /group set auto\/conflict/);
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+  const second = await runOnce(paths, state);
+  assert.deepEqual(second.failures, [{ group: 'auto/conflict', phase: 'weight-conflict' }]);
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+  await writeFile(join(dir, 'reverted'), '');
+  const third = await runOnce(paths, state);
+  assert.deepEqual(third.failures, []);
+  assert.equal(third.unchanged, 1);
+  assert.doesNotMatch(await calls(), /group set auto\/conflict/);
+});
+
+test('a stale applied after an unrecorded write is adopted without rewriting', async t => {
+  const { dir, paths, calls } = await fixture(t, ['Conflict  auto/conflict  weight · stays turn a/m · b/m']);
+  await writeFile(join(dir, 'reverted'), '');
+  const state = { applied: { 'auto/conflict': { routing: 'weight', stays: 'turn', weights: { 'a/m': 1, 'b/m': 1 } } } };
+  const report = await runOnce(paths, state);
+  assert.deepEqual(report.failures, []);
+  assert.equal(report.unchanged, 1);
+  assert.doesNotMatch(await calls(), /group set auto\/conflict/);
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+});
+
+test('hard priority orders the live full member list and reads back', async t => {
+  const { paths, calls } = await fixture(t, ['Pin  auto/order-extra  weight · stays turn a/m · b/m'], { expiring: {
+    hardPriority: true, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
+  } });
+  const report = await runOnce(paths, {});
+  assert.equal(report.overridden, 1);
+  assert.deepEqual(report.failures, []);
+  assert.match(await calls(), /group set auto\/order-extra routing=order stays=turn models=a\/m,b\/m,c\/m/);
+});
+
+test('hard priority skips pattern live groups without blocking other tuning', async t => {
+  const { paths, calls } = await fixture(t, [
+    'Pat  auto/patorder  weight · stays turn a/m · b/m',
+    'Healthy  auto/good  smart c/m · d/m',
+  ], { expiring: {
     hardPriority: true, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
   } });
   const report = await runOnce(paths, {});
   assert.equal(report.overridden, 0);
-  assert.equal(report.failures[0].phase, 'order-precondition');
-  assert.doesNotMatch(await calls(), /models=/);
+  assert.equal(report.failures[0].group, 'auto/patorder');
+  assert.equal(report.failures[0].phase, 'order-read');
+  assert.doesNotMatch(await calls(), /group set auto\/patorder/);
+  assert.match(await calls(), /group set auto\/good/);
+});
+
+test('skipProviders excludes only skipped members, not mixed groups', async t => {
+  const { paths, calls } = await fixture(t, ['Mixed  auto/mixed  smart a/m · b/m'], { skipProviders: ['a'] });
+  const report = await runOnce(paths, {});
+  assert.equal(report.tuned, 1);
+  assert.equal(report.skipReasons.excludedProvider, 0);
+  assert.match(await calls(), /group set auto\/mixed routing=weight stays=turn weight=b\/m=8/);
+  assert.doesNotMatch(await calls(), /weight=a\/m/);
+});
+
+test('skipProviders skips a group only when every member is skipped', async t => {
+  const { paths, calls } = await fixture(t, ['Mixed  auto/mixed  smart a/m · b/m'], { skipProviders: ['a', 'b'] });
+  const report = await runOnce(paths, {});
+  assert.equal(report.skipReasons.excludedProvider, 1);
+  assert.doesNotMatch(await calls(), /group set/);
 });
 
 test('managed groups and patterns do not write after an inconclusive read', async t => {

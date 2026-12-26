@@ -99,3 +99,104 @@ test('manage.patterns still reconciles patterns on a plugin-routed group', async
   assert.equal((await calls()).filter(line => line.startsWith('group set ')).length, 1);
   await readFile(join(dir, 'plugged'));
 });
+
+test('manage.patterns normalizes magpie/ prefixes like host CleanPattern', async t => {
+  const { paths, calls } = await fixture(t,
+    patternScript('auto/cleanpat', 'routing   weight', 'cleaned'));
+  const report = await reconcileManaged(paths, {
+    manage: { patterns: { 'auto/cleanpat': ['magpie/b/*'] } },
+  }, () => {});
+  assert.deepEqual(report.failures, []);
+  assert.equal(report.patterns, 2);
+  assert.ok((await calls()).some(line => line.startsWith('group set auto/cleanpat models+=b/* models-=a/*')));
+});
+
+function isolationScript() {
+  return `
+case "$1 $2" in
+  'group auto/iso')
+    if test -f patched; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n  patterns  b/*  1 model\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C · by pattern\\n  patterns  a/*  1 model\\n'
+    fi ;;
+  'group set')
+    case "$3" in
+      auto/iso) : > patched ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac`;
+}
+
+test('manage.groups reorder does not block manage.patterns for the same group', async t => {
+  const { paths, calls } = await fixture(t, isolationScript());
+  const report = await reconcileManaged(paths, {
+    manage: {
+      groups: { 'auto/iso': { models: ['b/m', 'a/m'] } },
+      patterns: { 'auto/iso': ['b/*'] },
+    },
+  }, () => {});
+  assert.equal(report.groups, 0);
+  assert.equal(report.patterns, 2);
+  assert.deepEqual(report.failures, []);
+  const log = (await calls()).join('\n');
+  assert.match(log, /group set auto\/iso models\+=b\/\* models-=a\/\*/);
+  assert.doesNotMatch(log, /models=b\/m,a\/m/);
+  assert.doesNotMatch(log, /models\+=c\/m/);
+});
+
+test('manage.groups pattern overlap does not block manage.patterns for the same group', async t => {
+  const { paths, calls } = await fixture(t, isolationScript());
+  const report = await reconcileManaged(paths, {
+    manage: {
+      groups: { 'auto/iso': { models: ['a/m', 'b/m', 'c/m'] } },
+      patterns: { 'auto/iso': ['b/*'] },
+    },
+  }, () => {});
+  assert.equal(report.groups, 0);
+  assert.equal(report.patterns, 2);
+  assert.deepEqual(report.failures, []);
+  const log = (await calls()).join('\n');
+  assert.match(log, /group set auto\/iso models\+=b\/\* models-=a\/\*/);
+  assert.doesNotMatch(log, /models\+=c\/m/);
+});
+
+test('manage.groups keeps safe pre-read, write and readback for groups without patterns', async t => {
+  const { paths, calls } = await fixture(t, `
+case "$1 $2" in
+  'group auto/plain')
+    if test -f patched; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n'
+    fi ;;
+  'group set')
+    case "$3" in
+      auto/plain) : > patched ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac`);
+  const report = await reconcileManaged(paths, {
+    manage: { groups: { 'auto/plain': { models: ['a/m', 'b/m', 'c/m'] } } },
+  }, () => {});
+  assert.deepEqual(report.failures, []);
+  assert.equal(report.groups, 1);
+  assert.match((await calls()).join('\n'), /group set auto\/plain models\+=c\/m/);
+});
+
+test('manage.groups reorder on a plain group still fails safely without writing', async t => {
+  const { paths, calls } = await fixture(t, `
+case "$1 $2" in
+  'group auto/plain') printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n' ;;
+  'group set') exit 1 ;;
+  *) exit 1 ;;
+esac`);
+  const report = await reconcileManaged(paths, {
+    manage: { groups: { 'auto/plain': { models: ['b/m', 'a/m'] } } },
+  }, () => {});
+  assert.equal(report.groups, 0);
+  assert.deepEqual(report.failures, [{ group: 'auto/plain', phase: 'managed-precondition' }]);
+  assert.doesNotMatch((await calls()).join('\n'), /group set/);
+});

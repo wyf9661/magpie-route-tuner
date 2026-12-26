@@ -119,3 +119,99 @@ test('unchanged limits and policy do not replace the module or invalidate the ga
   await tick();
   assert.deepEqual(await st(), before);
 });
+
+test('a broken log window skips scoring but keeps pause, managed and context safety', async t => {
+  const { root, stateFile, tick } = await install(t, {
+    enabled: true, pruneStale: false, addMissing: false,
+    contexts: { writeBack: false },
+    manage: { patterns: { 'auto/pat': ['b/*'] } },
+  });
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  await writeFile(join(root, 'usage.jsonl'), '{broken}\n');
+  await writeFile(join(root, 'providers.json'), JSON.stringify({ providers: [{ id: 'p', noModels: true, edited: 'x' }] }));
+  await writeFile(join(root, 'providers.after'), JSON.stringify({ providers: [{ id: 'p', noModels: false, edited: 'y' }] }));
+  await writeFile(join(root, 'quotas.json'), JSON.stringify({
+    p: { at: iso(now), quota: { provider: 'p', windows: [{ name: '临时额度', display: '临时额度 $5.00', resetsAt: iso(now + 3600000) }] } },
+  }));
+  await writeFile(stateFile, JSON.stringify({
+    rates: { a: { rate: 1, at: iso(now) }, b: { rate: 1, at: iso(now) } },
+    contexts: { a: { m: { limit: 8192, samples: 5, updatedAt: now } } },
+    tempQuotaPaused: { p: { at: iso(now - 60000), available: 0, stopUsd: 0.3, saved: {}, edited: 'x' } },
+  }));
+  const bin = join(root, 'magpie');
+  await writeFile(bin, `#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\\n' "$*" >> calls
+case "$1 $2" in
+  'groups ') printf 'Pat  auto/pat  weight · stays turn a/m · b/m\\n' ;;
+  'group auto/pat')
+    if test -f patched; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n  patterns  b/*  1 model\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n  patterns  a/*  1 model\\n'
+    fi ;;
+  'group set')
+    case "$3" in
+      auto/pat) : > patched ;;
+      *) exit 1 ;;
+    esac ;;
+  'provider models')
+    if test "$3" = p && test "$4" = all; then cp providers.after providers.json; fi ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  process.env.MAGPIE_BIN = bin;
+  await tick();
+  const calls = (await readFile(join(root, 'calls'), 'utf8')).trim().split('\n');
+  assert.ok(calls.includes('provider models p all'));
+  assert.ok(calls.some(line => line.startsWith('group set auto/pat models+=b/* models-=a/*')));
+  assert.ok(!calls.some(line => line.startsWith('group set auto/pat routing=weight')));
+  const saved = JSON.parse(await readFile(stateFile, 'utf8'));
+  assert.deepEqual(saved.tempQuotaPaused, {});
+  assert.equal(saved.contexts.a.m.samples, 5);
+  assert.equal(saved.lastReport.skipReasons.incomplete, 1);
+});
+
+test('a weight conflict does not block manage.patterns in the same tick', async t => {
+  const { root, stateFile, tick } = await install(t, {
+    enabled: true, pruneStale: false, addMissing: false,
+    contexts: { writeBack: false },
+    manage: { patterns: { 'auto/g': ['b/*'] } },
+  });
+  const now = Date.now();
+  const iso = ms => new Date(ms).toISOString();
+  await writeFile(join(root, 'providers.json'), JSON.stringify({ providers: [] }));
+  await writeFile(stateFile, JSON.stringify({
+    rates: { a: { rate: 1, at: iso(now) }, b: { rate: 1, at: iso(now) } },
+    applied: { 'auto/g': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } },
+  }));
+  const bin = join(root, 'magpie');
+  await writeFile(bin, `#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\\n' "$*" >> calls
+case "$1 $2" in
+  'groups ') printf 'G  auto/g  weight · stays turn a/m · b/m · a/* (1)\\n' ;;
+  'group auto/g')
+    if test -f patched; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 1\\n       2 b/m  B · weight 1\\n  patterns  b/*  1 model\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 1\\n       2 b/m  B · weight 1\\n  patterns  a/*  1 model\\n'
+    fi ;;
+  'group set')
+    case "$3" in
+      auto/g) : > patched ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  process.env.MAGPIE_BIN = bin;
+  await tick();
+  const calls = (await readFile(join(root, 'calls'), 'utf8')).trim().split('\n');
+  assert.ok(calls.some(line => line.startsWith('group set auto/g models+=b/* models-=a/*')));
+  assert.ok(!calls.some(line => line.startsWith('group set auto/g routing=weight')));
+  const saved = JSON.parse(await readFile(stateFile, 'utf8'));
+  assert.deepEqual(saved.lastReport.failures, [{ group: 'auto/g', phase: 'weight-conflict' }]);
+  assert.deepEqual(saved.applied['auto/g'].weights, { 'a/m': 8, 'b/m': 8 });
+});

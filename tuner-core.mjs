@@ -41,7 +41,24 @@ const MAGPIE_BIN = process.env.MAGPIE_BIN || "/opt/magpie/bin/magpie";
 const GROUP_ROUTINGS = new Set(["smart", "order", "rotate", "usage", "pace", "weight", "free", "fast", "drain", "pace-drain", "cheap", "expiring", "free-cheap", "fit", "manual"]);
 const MEMBER_RE = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_.:@ /-]+$/;
 // magpie provider.IsPattern: a "free:" or "re:" prefix, or a "*" anywhere.
-const isPatternText = (s) => /^(?:re:|free:)/i.test(String(s)) || String(s).includes("*");
+const isPatternText = (s) => {
+  const p = String(s ?? "").trim();
+  return p.startsWith("free:") || p.startsWith("re:") || p.includes("*");
+};
+// magpie provider.CleanPattern: trim, drop a leading "magpie/" (also after
+// "free:"), reject a model id that is not a pattern. "" for an empty entry.
+function cleanPattern(value) {
+  let p = String(value ?? "").trim();
+  if (p.startsWith("magpie/")) p = p.slice(7);
+  if (p.startsWith("free:")) {
+    let scope = p.slice(5).trim();
+    if (scope.startsWith("magpie/")) scope = scope.slice(7);
+    if (!scope || scope.startsWith("free:")) return null;
+    p = `free:${scope}`;
+  }
+  if (!p) return "";
+  return isPatternText(p) ? p : null;
+}
 const RATE_CACHE_MS = 60 * 60 * 1000;
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -223,9 +240,12 @@ function parseGroupsCli(text) {
       // magpie groups appends each group pattern as "<pattern> (N)" or
       // "<pattern> (matches nothing…)". Keep them apart from members.
       const pat = chunk.trim().match(/^(.+?)\s+\((\d+|matches nothing.*)\)\s*$/i);
-      if (pat && isPatternText(pat[1])) {
-        patterns.push(pat[1]);
-        return null;
+      if (pat) {
+        const cleaned = cleanPattern(pat[1]);
+        if (cleaned) {
+          patterns.push(cleaned);
+          return null;
+        }
       }
       return s;
     }).filter((s) => s && MEMBER_RE.test(s.id));
@@ -258,13 +278,22 @@ function parseGroupLive(text) {
     if (affinity) stays = affinity[1];
     // magpie group <id> prints "  patterns  <pattern>  1 model" / "  N models" and
     // continuation lines of the same shape; pattern lines are read to reconcile rules.
-    const pat = line.match(/^\s*(?:patterns\s+)?(\S+)\s+(?:\d+ models?|matches nothing)/i);
-    if (pat && (/^\s*patterns\s+/i.test(line) || inPatterns)) {
-      patterns.push(pat[1]);
-      inPatterns = true;
+    // A pattern may contain spaces (e.g. "re:^relay/GPT-6 Sol.*"), so capture up
+    // to the trailing count/matches-nothing suffix instead of the first token.
+    const labeled = /^\s*patterns\s+/i.test(line);
+    const pat = line.match(/^\s*(?:patterns\s+)?(.+?)\s{2,}(?:\d+ models?|matches nothing.*)\s*$/i);
+    if (pat && (labeled || inPatterns)) {
+      const cleaned = cleanPattern(pat[1]);
+      if (cleaned) {
+        patterns.push(cleaned);
+        inPatterns = true;
+        continue;
+      }
+      inPatterns = false;
       continue;
     }
-    if (!/^\s{10,}\S/.test(line)) inPatterns = false;
+    if (labeled) { inPatterns = false; continue; }
+    inPatterns = false;
     // member id can hold spaces (e.g. "relay/GPT-6 Sol"); magpie separates it
     // from the label with two spaces, and from the weight with " · weight N".
     const member = line.match(/^\s*(?:models\s+)?\d+\s+(\S+\/[^]*?)(?:\s{2,}|\s*$)/i);
@@ -940,9 +969,10 @@ async function writeContextsBack(state, cfg, log) {
 // ---------------------------------------------------------------------------
 // 应用
 // ---------------------------------------------------------------------------
-function applyGroup(cliId, routing, weights, stays) {
+function applyGroup(cliId, routing, weights, members, stays) {
   const args = ["group", "set", cliId, `routing=${routing}`];
   if (stays) args.push(`stays=${stays}`);
+  if (routing === "order" && members?.length) args.push(`models=${members.join(",")}`);
   if (weights && Object.keys(weights).length) {
     args.push(`weight=${Object.entries(weights).map(([m, w]) => `${m}=${w}`).join(",")}`);
   }
@@ -969,35 +999,35 @@ function unchangedAfterWrite(before, after, members, routing = before.routing, s
     && members.filter(m => before.members.includes(m)).every(m => before.unavailable.has(m) === after.unavailable.has(m));
 }
 
-function groupIntent(g, weights, stays, hard = []) {
-  if (hard.length) {
-    const pinned = m => hard.includes(m.split("/")[0]);
-    return { routing: "order", members: [...g.members.filter(pinned), ...g.members.filter(m => !pinned(m))], stays };
-  }
+function groupIntent(g, weights, stays) {
   return { routing: "weight", members: g.members, weights, stays };
 }
 
 async function applyGroupIntent(g, intent, cfg, state, report, now) {
   const id = g.cliId;
-  const { routing, members, stays, weights } = intent;
+  const { routing, stays, weights } = intent;
   let phase = `${routing}-read`;
   try {
     const live = await readGroup(id);
     phase = `${routing}-conflict`;
     if (!agreesWithCensus(g, live)) throw new Error("live routing, stays, members or patterns differ from census");
-    if (routing === "order") {
-      if (!sameList(members, live.members)) {
-        phase = "order-precondition";
-        throw new Error("host cannot conditionally replace group membership");
-      }
-      if (live.routing === routing && live.stays === stays) { report.unchanged++; return; }
-    }
     const prev = state.applied[id];
     const matchingWeights = (candidate, tol) => Object.entries(candidate ?? {}).every(([m, w]) => {
       const got = live.weights[m] ?? 1;
       return Math.min(got, w) < cfg.minWeight ? got === w : Math.abs(got - w) <= tol;
     });
     if (prev?.routing === "weight" && live.routing === "weight" && !matchingWeights(prev.weights, 0)) {
+      // Live weights changed outside the last verified write. If they already
+      // match this round's intent (a previous write landed before its readback
+      // failed), adopt them. Otherwise block only this round so manual changes
+      // stay untouched; the next round re-reads live and re-verifies.
+      if (routing === "weight" && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
+        const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
+        delete state.overrides[id];
+        state.applied[id] = { routing, stays, weights: liveWeights, at: new Date(now).toISOString() };
+        report.unchanged++;
+        return;
+      }
       throw new Error("live weights differ from the last verified write");
     }
     if (routing === "weight" && live.routing === routing && live.stays === stays && matchingWeights(weights, 0)) {
@@ -1012,9 +1042,8 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
       return;
     }
     if (!cfg.dryRun) {
-      if (routing === "order") state.overrides[id] ??= { prevRouting: live.routing, prevWeights: prev?.weights ?? {}, at: new Date(now).toISOString() };
       phase = `${routing}-write`;
-      await applyGroup(id, routing, weights, stays);
+      await applyGroup(id, routing, weights, null, stays);
       phase = `${routing}-readback`;
       const saved = await readGroup(id);
       if (!unchangedAfterWrite(live, saved, live.namedMembers, routing, stays)
@@ -1031,6 +1060,47 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
   } catch (err) {
     report.failures.push({ group: id, phase });
     log(`${id}: ${phase}: ${err.message}`);
+  }
+}
+
+// Never rewrite models from a partial list: order is a whole-group operation.
+// Read the daemon's full member list, exclude pattern/manual groups, then write
+// and read back. A host that cannot do this only skips the order write.
+async function prioritizeGroup(g, hard, cfg, state, report, now) {
+  const id = g.cliId;
+  let phase = "order-read";
+  try {
+    const live = parseGroupLive(await runMagpie(["group", id], 30000));
+    if (!live.routing || live.routing === "manual" || live.patterns.length
+      || !g.members.every(m => live.members.includes(m))) {
+      throw new Error("group changed or incomplete");
+    }
+    const pinned = m => hard.includes(m.split("/")[0]);
+    const ordered = [...live.members.filter(pinned), ...live.members.filter(m => !pinned(m))];
+    const stays = cfg.staysGroups?.[id] ?? cfg.stays;
+    const matches = group => group.routing === "order" && group.stays === stays
+      && group.members.length === ordered.length && ordered.every((m, i) => group.members[i] === m);
+    if (matches(live)) {
+      report.unchanged++;
+      return;
+    }
+    if (!cfg.dryRun) {
+      // A failing CLI or readback may follow a successful save. Retain recovery
+      // metadata without claiming a verified override in the report.
+      state.overrides[id] ??= {
+        prevRouting: live.routing, prevWeights: state.applied[id]?.weights ?? {}, at: new Date(now).toISOString(),
+      };
+      phase = "order-write";
+      await applyGroup(id, "order", null, ordered, stays);
+      phase = "order-readback";
+      const saved = parseGroupLive(await runMagpie(["group", id], 30000));
+      if (!matches(saved)) throw new Error("group order readback mismatch");
+    }
+    report.overridden++;
+    log(`${cfg.dryRun ? "[dry-run] " : ""}${id}: 临期保障 → order，置顶 ${hard.join(",")}`);
+  } catch (err) {
+    report.failures.push({ group: id, phase });
+    log(`${id}: ${phase} 失败 ${err?.message ?? err}`);
   }
 }
 
@@ -1074,7 +1144,9 @@ function groupNeedsChange(cur, spec) {
 // 新站点/新暴露模型自动加入，上游摘除自动离开。配置在 manage.patterns，用
 // models+= / models-= 单独增删 pattern，避免 models= 把命名成员或其它规则冲掉。
 function patternMatches(pattern, id) {
-  let p = String(pattern ?? "").trim().replace(/^magpie\//, "");
+  const cleaned = cleanPattern(pattern);
+  if (cleaned === null) return true; // unreadable pattern: conservative
+  let p = cleaned;
   if (p.startsWith("free:")) p = p.slice(5).trim();
   if (!p) return false;
   if (p.startsWith("re:")) {
@@ -1098,20 +1170,25 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
   const manage = cfg?.manage ?? {};
   const report = { groups: 0, aliases: 0, patterns: 0, failures: [] };
   if (cfg.dryRun) return report;
-  const blocked = new Set(conflicts);
-  const fail = (id, phase, err) => {
+  const blockedGroups = new Set(conflicts);
+  const blockedPatterns = new Set();
+  const fail = (blocked, id, phase, err) => {
     blocked.add(id);
     report.failures.push({ group: id, phase });
     log(`manage: ${id}: ${phase}: ${err.message}`);
   };
   for (const [id, spec] of Object.entries(manage.groups ?? {})) {
-    if (blocked.has(id)) continue;
+    if (blockedGroups.has(id)) continue;
     const models = (spec?.models ?? []).filter(Boolean);
     if (!models.length) continue;
     let phase = "managed-read";
     try {
       const before = await readGroup(id);
       if (!validGroupLive(before) || before.routing === "manual") throw new Error("incomplete or manual group");
+      // Pattern groups only manage their declared patterns; membership and
+      // routing stay with manage.patterns / the host so pattern overlap or a
+      // reorder cannot rewrite dynamic members.
+      if (before.patterns.length > 0) continue;
       if (!groupNeedsChange(before, spec)) continue;
       const remove = before.namedMembers.filter(m => !models.includes(m));
       const add = models.filter(m => !before.namedMembers.includes(m));
@@ -1131,7 +1208,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
       const saved = await readGroup(id);
       if (!unchangedAfterWrite(before, saved, models, spec.routing ?? before.routing, spec.stays ?? before.stays)) throw new Error("managed group readback mismatch");
       report.groups++;
-    } catch (err) { fail(id, phase, err); }
+    } catch (err) { fail(blockedGroups, id, phase, err); }
   }
   for (const [target, alias] of Object.entries(manage.aliases ?? {})) {
     try {
@@ -1140,16 +1217,17 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
       await runMagpie(["model", "name", target, alias], 20000);
       if ((await runMagpie(["model", "name", target], 20000)).trim() !== alias) throw new Error("alias readback mismatch");
       report.aliases++;
-    } catch (err) { fail(target, "alias", err); }
+    } catch (err) { fail(blockedGroups, target, "alias", err); }
   }
   for (const [id, want] of Object.entries(manage.patterns ?? {})) {
-    if (blocked.has(id)) continue;
-    const patterns = [...new Set((Array.isArray(want) ? want : [want]).filter(Boolean))];
+    if (blockedPatterns.has(id)) continue;
     let phase = "patterns-read";
     try {
+      const cleaned = (Array.isArray(want) ? want : [want]).filter(Boolean).map(cleanPattern);
+      if (cleaned.some(p => p === null)) throw new Error("invalid pattern declaration");
+      const patterns = [...new Set(cleaned.filter(Boolean))];
       const before = await readGroup(id);
       if (!validGroupLive(before)) throw new Error("incomplete group");
-      if (patterns.some(p => !isPatternText(p))) throw new Error("invalid pattern declaration");
       const remove = before.patterns.filter(p => !patterns.includes(p));
       const add = patterns.filter(p => !before.patterns.includes(p));
       if (!remove.length && !add.length) continue;
@@ -1162,7 +1240,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
         throw new Error("pattern readback mismatch");
       }
       report.patterns += add.length + remove.length;
-    } catch (err) { fail(id, phase, err); }
+    } catch (err) { fail(blockedPatterns, id, phase, err); }
   }
   return report;
 }
@@ -1525,7 +1603,15 @@ async function runOnce(paths, state, options = {}) {
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
-  const { now, usageRows, routeRows } = await collectLogWindow(paths, cfg.windowHours);
+  let now = Date.now();
+  let usageRows = [], routeRows = [];
+  let logFailure = null;
+  try {
+    ({ now, usageRows, routeRows } = await collectLogWindow(paths, cfg.windowHours));
+  } catch (err) {
+    logFailure = err;
+    log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
+  }
   const groups = parseGroupsCli(await runMagpie(["groups"], 30000));
   const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
   const providersDoc = await readJson(paths.providers, null);
@@ -1534,7 +1620,7 @@ async function runOnce(paths, state, options = {}) {
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
   if (!groups.length) {
     log("没解析到任何组");
-    if (options.contexts && await applyContextRound(workingState, signals, index, cfg, now, log, dryRun) && !dryRun) {
+    if (!logFailure && options.contexts && await applyContextRound(workingState, signals, index, cfg, now, log, dryRun) && !dryRun) {
       await writeJsonAtomic(paths.state, workingState);
     }
     return "no-groups";
@@ -1592,7 +1678,7 @@ async function runOnce(paths, state, options = {}) {
     if (!g.members.length) { recordSkip("empty"); continue; }
     if (g.routing === "manual") { recordSkip("manual"); continue; }
     if (only.size && !only.has(g.cliId)) { recordSkip("outsideScope"); continue; }
-    if (g.members.some((m) => skip.has(m.split("/")[0]))) { recordSkip("excludedProvider"); continue; }
+    if (g.members.every((m) => skip.has(m.split("/")[0]))) { recordSkip("excludedProvider"); continue; }
     const isPatternGroup = (g.patterns?.length ?? 0) > 0;
 
     // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
@@ -1669,7 +1755,11 @@ async function runOnce(paths, state, options = {}) {
 
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
-      intents.push([g, groupIntent(g, null, stays, hard)]);
+      await prioritizeGroup(g, hard, cfg, workingState, report, now);
+      continue;
+    }
+    if (logFailure) {
+      recordSkip("incomplete");
       continue;
     }
 
@@ -1695,14 +1785,16 @@ async function runOnce(paths, state, options = {}) {
         initialChoices: shares.counts.get(r.member) ?? 0,
       })),
     };
-    const weights = Object.fromEntries(rows.map(r => [r.member, r.weight]));
+    const weights = {};
+    for (const r of rows) if (!skip.has(r.pid)) weights[r.member] = r.weight;
+    if (!Object.keys(weights).length) { recordSkip("excludedProvider"); continue; }
     intents.push([g, groupIntent(g, weights, stays)]);
   }
   for (const [group, intent] of intents) {
     await applyGroupIntent(group, intent, cfg, workingState, report, now);
   }
 
-  if (options.contexts) await applyContextRound(workingState, signals, index, cfg, now, log, dryRun);
+  if (options.contexts && !logFailure) await applyContextRound(workingState, signals, index, cfg, now, log, dryRun);
   workingState.lastRunAt = new Date(now).toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
@@ -1783,4 +1875,4 @@ export {
 };
 export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern };

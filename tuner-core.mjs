@@ -32,6 +32,7 @@ import { mkdir, readFile, writeFile, rename, open, unlink, rmdir, stat } from "n
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import { clampContext, contextPolicy, estimateInputTokens, parseContextRefusal, isContextRefusal, classifyRefusal } from "./context-policy.mjs";
 import { collectLogWindow } from "./log-window.mjs";
 import { scoreGroup, actualShares, attachRouteSignals } from "./scoring.mjs";
@@ -108,6 +109,25 @@ const DEFAULTS = {
   balances: {},
   creditBalances: {},
   creditBurnRates: {},
+  // Slow hosts (single-core ptrace/proot) need a bounded group pass. The
+  // per-tick limits default to off; the production config enables them.
+  scheduler: {
+    groupsTimeoutMs: 180000,
+    groupTimeoutMs: 60000,
+    auxTimeoutMs: 60000,
+    budgetMs: 0,
+    maxGroupsPerTick: 0,
+    groupReadEstimateMs: 20000,
+    budgetMarginMs: 3000,
+    activityMinutes: 30,
+    failureMinutes: 30,
+    prioritizeExpiring: true,
+    maxRateReadsPerTick: 0,
+    rateReadEstimateMs: 10000,
+    maxContextWritesPerTick: 0,
+    contextWriteEstimateMs: 10000,
+    groupWriteReserveCount: 3,
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -165,6 +185,20 @@ function withDefaults(cfg) {
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
+  merged.scheduler = { ...DEFAULTS.scheduler, ...(cfg?.scheduler ?? {}) };
+  for (const key of Object.keys(DEFAULTS.scheduler)) {
+    const fallback = DEFAULTS.scheduler[key];
+    if (typeof fallback === "boolean") {
+      const value = cfg?.scheduler?.[key];
+      merged.scheduler[key] = value === false || value === "false" || value === 0
+        ? false : value === true || value === "true" || value === 1 ? true : fallback;
+    } else {
+      const value = cfg?.scheduler?.[key];
+      const valid = value !== null && value !== undefined && typeof value !== "boolean"
+        && !(typeof value === "string" && !value.trim());
+      merged.scheduler[key] = valid ? Math.max(0, finite(value, fallback)) : fallback;
+    }
+  }
   merged.lowBalanceRunwayDays = clamp(finite(merged.lowBalanceRunwayDays, DEFAULTS.lowBalanceRunwayDays), 0, 3650);
   merged.creditFloor = Math.max(0, finite(merged.creditFloor, DEFAULTS.creditFloor));
   merged.minWeight = clamp(Number.isFinite(Number(merged.minWeight)) ? Number(merged.minWeight) : DEFAULTS.minWeight, 1, 1000);
@@ -177,9 +211,27 @@ function withDefaults(cfg) {
 // ---------------------------------------------------------------------------
 // magpie CLI
 // ---------------------------------------------------------------------------
+const CLI_TIMEOUTS = { groups: 180000, group: 60000, aux: 60000 };
+let cliTimeouts = { ...CLI_TIMEOUTS };
+let observedGroupMs = 0;
+let observedAuxMs = 0;
+
+function configureCli(cfg) {
+  const s = withDefaults(cfg).scheduler;
+  cliTimeouts = {
+    groups: Math.max(1000, finite(s.groupsTimeoutMs, CLI_TIMEOUTS.groups)),
+    group: Math.max(1000, finite(s.groupTimeoutMs, CLI_TIMEOUTS.group)),
+    aux: Math.max(1000, finite(s.auxTimeoutMs, CLI_TIMEOUTS.aux)),
+  };
+}
+
 function runMagpie(args, timeoutMs = 30000) {
+  const started = performance.now();
   return new Promise((resolve, reject) => {
     execFile(process.env.MAGPIE_BIN || MAGPIE_BIN, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => {
+      const elapsed = performance.now() - started;
+      if (args[0] === "group") observedGroupMs = observedGroupMs > 0 ? observedGroupMs * 0.5 + elapsed * 0.5 : elapsed;
+      else if (args[0] === "provider" || args[0] === "model") observedAuxMs = observedAuxMs > 0 ? observedAuxMs * 0.5 + elapsed * 0.5 : elapsed;
       if (err) {
         // A child can echo arguments, URLs or credentials on stderr. Report
         // exit metadata only, never relay arbitrary host output.
@@ -190,6 +242,103 @@ function runMagpie(args, timeoutMs = 30000) {
       resolve(String(stdout ?? ""));
     });
   });
+}
+
+// The scheduler budget covers the whole tick (log window, census, scoring and
+// live group checks). Estimate each command from the configured floor and the
+// host's own observed latency; reserve headroom for writes and readbacks.
+function createRunBudget(cfg, startedAt = performance.now()) {
+  const s = cfg?.scheduler ?? {};
+  const limitMs = Math.max(0, finite(s.budgetMs, 0));
+  const fallback = Math.max(1, finite(s.groupReadEstimateMs, 20000));
+  const margin = Math.max(0, finite(s.budgetMarginMs, 3000));
+  const estimate = () => Math.max(fallback, observedGroupMs || 0);
+  return {
+    enabled: limitMs > 0,
+    estimateMs: estimate,
+    remainingMs() {
+      return limitMs <= 0 ? Infinity : limitMs - (performance.now() - startedAt);
+    },
+    canSpendMs(ms, count = 1, reserveMs = 0) {
+      if (limitMs <= 0) return true;
+      const cost = Math.max(1, Number(ms) || fallback, observedAuxMs || 0) * Math.max(1, count) * 1.1;
+      return this.remainingMs() >= cost + margin + Math.max(0, reserveMs);
+    },
+    canSpend(count = 1) {
+      return this.canSpendMs(estimate(), count);
+    },
+  };
+}
+
+function traceHasFailure(tries) {
+  if (!Array.isArray(tries)) return false;
+  return tries.some((t) => {
+    const status = Number(t?.status);
+    return Number.isFinite(status) && status !== 200 && status !== 499
+      && (status >= 500 || [401, 403, 404, 408, 409, 429].includes(status));
+  });
+}
+
+function groupTraceActivity(routeRows, now, cfg) {
+  const s = cfg?.scheduler ?? {};
+  const activeMs = Math.max(1, finite(s.activityMinutes, 30)) * 60_000;
+  const failureMs = Math.max(1, finite(s.failureMinutes, 30)) * 60_000;
+  const out = new Map();
+  for (const row of routeRows ?? []) {
+    const rawId = row?.group?.ref ?? row?.group?.id;
+    const id = row?.group?.ref ?? (rawId !== undefined && rawId !== null ? `auto/${rawId}` : null);
+    const at = Date.parse(row?.time);
+    if (typeof id !== "string" || !Number.isFinite(at) || at > now) continue;
+    let entry = out.get(id);
+    if (!entry) { entry = { lastAt: 0, lastFailureAt: 0 }; out.set(id, entry); }
+    if (at >= now - activeMs && at > entry.lastAt) entry.lastAt = at;
+    if (at >= now - failureMs && at > entry.lastFailureAt && traceHasFailure(row.tries)) entry.lastFailureAt = at;
+  }
+  return out;
+}
+
+function orderGroupCandidates(candidates, { activity, expiringProviders, state, now, cfg }) {
+  const s = cfg?.scheduler ?? {};
+  const activeMs = Math.max(1, finite(s.activityMinutes, 30)) * 60_000;
+  const failureMs = Math.max(1, finite(s.failureMinutes, 30)) * 60_000;
+  const max = Math.max(0, finite(s.maxGroupsPerTick, 0));
+  const checkedAt = id => {
+    const value = state?.groupSchedule?.checkedAt?.[id];
+    if (typeof value === "number") return value;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const rows = candidates.map((g, index) => {
+    const a = activity.get(g.cliId) ?? {};
+    const failure = a.lastFailureAt > 0 && a.lastFailureAt >= now - failureMs;
+    const active = a.lastAt > 0 && a.lastAt >= now - activeMs;
+    const followUp = Boolean(
+      state?.staleWatch?.[g.cliId]?.members?.length ||
+      state?.addWatch?.[g.cliId]?.members?.length ||
+      state?.shrinkWatch?.[g.cliId]
+    );
+    const expiring = Array.isArray(expiringProviders)
+      ? g.members.some(m => expiringProviders.includes(m.split("/")[0]))
+      : [...expiringProviders].some(pid => g.members.some(m => m.split("/")[0] === pid));
+    const tier = failure || followUp || expiring ? 0 : active ? 1 : 2;
+    return { g, index, tier, at: checkedAt(g.cliId) };
+  });
+  rows.sort((a, b) => a.tier - b.tier || a.at - b.at || a.index - b.index);
+  const urgent = rows.filter(r => r.tier === 0);
+  const active = rows.filter(r => r.tier === 1);
+  const cold = rows.filter(r => r.tier === 2);
+  if (max === 1 && cold.length && urgent.length === 0 && active.length > 0) {
+    return state?.groupSchedule?.coldTurn
+      ? [...cold, ...urgent, ...active].map(r => r.g)
+      : [...urgent, ...active, ...cold].map(r => r.g);
+  }
+  // Reserve a cold slot only after all urgent groups. A persistent failure is
+  // never displaced by background rotation; active groups share the remaining
+  // slots with one cold group and the checkedAt order keeps that slot fair.
+  if (max > 1 && cold.length && urgent.length < max) {
+    return [...urgent, cold[0], ...active, ...cold.slice(1)].map(r => r.g);
+  }
+  return [...urgent, ...active, ...cold].map(r => r.g);
 }
 
 // 成员后面可能挂 "(not served)" / "(not served: 某站 is off)" / "(no member ready)"
@@ -687,26 +836,58 @@ async function loadBalances(paths, cfg, index) {
 // magpie provider <id> 的输出里带 · 0.05x 倍率。只读倍率，不读模型名单：
 // 名单会截断（"… 4 more"）、会过期、站点随时加模型，按它判"幽灵成员"会误伤。
 // 谁真的答不上来，用量里的零成功会说话。
-async function loadRates(paths, state, cfg, providerIds) {
+async function loadRates(paths, state, cfg, providerIds, budget = null) {
   const cache = state.rates ?? {};
   const now = Date.now();
   const rates = new Map();
   providerIds = [...new Set(providerIds ?? [])].filter((id) => /^[a-z0-9][a-z0-9._-]*$/i.test(id));
+  const stale = providerIds.filter((pid) => {
+    const at = Date.parse(cache[pid]?.at);
+    return !(cache[pid] && Number.isFinite(at) && now - at < RATE_CACHE_MS);
+  }).sort((a, b) => (Date.parse(cache[a]?.at) || 0) - (Date.parse(cache[b]?.at) || 0));
+  const maxReads = Math.max(0, finite(cfg.scheduler?.maxRateReadsPerTick, 0));
+  const rateEstimate = Math.max(1, finite(cfg.scheduler?.rateReadEstimateMs, 10000));
+  const reserveCount = Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3));
+  const reservedGroupMs = Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * reserveCount;
+  const probe = state.rateProbeFailures ?? {};
+  const knownProviders = new Set(providerIds);
+  for (const pid of Object.keys(probe)) if (!knownProviders.has(pid)) delete probe[pid];
+  const eligibleStale = stale.filter(pid => Number(probe[pid]?.nextAt ?? 0) <= now);
+  const orderIndex = new Map(providerIds.map((pid, i) => [pid, i]));
+  const cursor = providerIds.length ? Math.max(0, Number(state.rateReadCursor) || 0) % providerIds.length : 0;
+  const staleOrder = [...eligibleStale].sort((a, b) => {
+    const da = (orderIndex.get(a) - cursor + providerIds.length) % providerIds.length;
+    const db = (orderIndex.get(b) - cursor + providerIds.length) % providerIds.length;
+    return da - db;
+  });
+  const refresh = new Set(staleOrder.slice(0, maxReads > 0 ? maxReads : staleOrder.length));
+  if (!cfg.dryRun && maxReads > 0 && providerIds.length) state.rateReadCursor = (cursor + maxReads) % providerIds.length;
   for (const pid of providerIds) {
     if (cfg.dryRun) {
       rates.set(pid, Number.isFinite(Number(cfg.rates?.[pid])) ? Number(cfg.rates[pid]) : (cache[pid]?.rate ?? 1));
       continue;
     }
     const hit = cache[pid];
-    if (hit && now - Date.parse(hit.at) < RATE_CACHE_MS) { rates.set(pid, hit.rate); continue; }
+    if (!refresh.has(pid)) {
+      rates.set(pid, Number.isFinite(Number(cfg.rates?.[pid])) ? Number(cfg.rates[pid]) : (hit?.rate ?? 1));
+      continue;
+    }
+    if (!cfg.dryRun && budget && !budget.canSpendMs(rateEstimate, 1, reservedGroupMs)) {
+      rates.set(pid, Number.isFinite(Number(cfg.rates?.[pid])) ? Number(cfg.rates[pid]) : (hit?.rate ?? 1));
+      continue;
+    }
     try {
-      const text = await runMagpie(["provider", pid], 20000);
+      const text = await runMagpie(["provider", pid], cliTimeouts.aux);
       const m = text.match(/·\s*([0-9]+(?:\.[0-9]+)?)x/);
       const rate = m ? Number(m[1]) : 1;
       rates.set(pid, rate);
       cache[pid] = { rate, at: new Date().toISOString() };
+      delete probe[pid];
     } catch {
-      rates.set(pid, cfg.rates?.[pid] ?? 1);
+      rates.set(pid, cfg.rates?.[pid] ?? hit?.rate ?? 1);
+      const attempts = Math.min(8, (Number(probe[pid]?.attempts) || 0) + 1);
+      const delayMs = Math.min(60 * 60_000, 5 * 60_000 * 2 ** (attempts - 1));
+      probe[pid] = { attempts, at: now, nextAt: now + delayMs };
     }
   }
   // 手写倍率优先级最高：key 站没有 · Nx 标签，自动抓又抓不到（/models 403 或没有 pricing），
@@ -715,6 +896,7 @@ async function loadRates(paths, state, cfg, providerIds) {
     if (Number.isFinite(Number(rate))) rates.set(resolvePid(pid, { ...state, ids: new Set(providerIds), alias: new Map() }), Number(rate));
   }
   state.rates = cache;
+  state.rateProbeFailures = probe;
   return rates;
 }
 
@@ -957,17 +1139,25 @@ function enforceContextBody(body, providerId, model, state, cfg) {
 // 免得每 5 分钟打一遍 CLI。written 记上次写过的值；写失败（provider 已删、站点
 // 不认这个模型）记 writeFailed，同一 limit 隔 6 小时再试，避免每轮刷 CLI 和日志。
 const CONTEXT_WRITE_RETRY_MS = 6 * 3600_000;
-async function writeContextsBack(state, cfg, log) {
+async function writeContextsBack(state, cfg, log, budget = null) {
   if (cfg?.contexts?.writeBack === false) return [];
   const written = [];
+  let count = 0;
+  const maxWrites = Math.max(0, finite(cfg.scheduler?.maxContextWritesPerTick, 0));
+  const estimate = Math.max(1, finite(cfg.scheduler?.contextWriteEstimateMs, 10000));
+  const reserveGroupCommands = Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3));
+  const reserveManagedMs = budget ? budget.estimateMs() * reserveGroupCommands : 0;
   for (const [pid, models] of Object.entries(state?.contexts ?? {})) {
     for (const [model, info] of Object.entries(models ?? {})) {
       const limit = info?.limit;
       if (!(limit > 0) || info?.written === limit) continue;
       const failed = info?.writeFailed;
       if (failed && failed.limit === limit && Date.now() - Number(failed.at ?? 0) < CONTEXT_WRITE_RETRY_MS) continue;
+      if (maxWrites > 0 && count >= maxWrites) continue;
+      if (!cfg.dryRun && budget && !budget.canSpendMs(estimate, 1, reserveManagedMs)) continue;
+      count++;
       try {
-        await runMagpie(["model", "context", `${pid}/${model}`, String(limit)], 20000);
+        await runMagpie(["model", "context", `${pid}/${model}`, String(limit)], cliTimeouts.aux);
         info.written = limit;
         delete info.writeFailed;
         written.push(`${pid}/${model}=${limit}`);
@@ -993,14 +1183,14 @@ function applyGroup(cliId, routing, weights, members, stays) {
   if (weights && Object.keys(weights).length) {
     args.push(`weight=${Object.entries(weights).map(([m, w]) => `${m}=${w}`).join(",")}`);
   }
-  return runMagpie(args, 30000);
+  return runMagpie(args, cliTimeouts.group);
 }
 
 const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const PLUGIN_ROUTING_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const validGroupLive = live => (GROUP_ROUTINGS.has(live.routing) || PLUGIN_ROUTING_RE.test(live.routing)) && Boolean(live.stays)
   && live.members.every(m => MEMBER_RE.test(m)) && new Set(live.members).size === live.members.length;
-const readGroup = async id => parseGroupLive(await runMagpie(["group", id], 30000));
+const readGroup = async id => parseGroupLive(await runMagpie(["group", id], cliTimeouts.group));
 
 function agreesWithCensus(group, live) {
   return validGroupLive(live) && live.routing !== "manual"
@@ -1020,7 +1210,8 @@ function groupIntent(g, weights, stays) {
   return { routing: "weight", members: g.members, weights, stays };
 }
 
-async function applyGroupIntent(g, intent, cfg, state, report, now) {
+async function applyGroupIntent(g, intent, cfg, state, report, now, budget = null) {
+  if (budget && !budget.canSpend(1)) return "deferred";
   const id = g.cliId;
   const { routing, stays, weights } = intent;
   const clearPending = () => {
@@ -1029,13 +1220,20 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
     if (!Object.keys(state.pendingWeights).length) delete state.pendingWeights;
   };
   let phase = `${routing}-read`;
+  let liveChecked = false;
   try {
     const live = await readGroup(id);
+    liveChecked = true;
+    let stagedAdopt = null;
+    const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
     const adoptLive = (verifiedStays) => {
-      const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
       delete state.overrides[id];
       clearPending();
       state.applied[id] = { routing: "weight", stays: verifiedStays, weights: liveWeights, at: new Date(now).toISOString() };
+      stagedAdopt = null;
+    };
+    const commitStaged = () => {
+      if (stagedAdopt) adoptLive(stagedAdopt.stays);
     };
     phase = `${routing}-conflict`;
     if (!agreesWithCensus(g, live)) throw new Error("live routing, stays, members or patterns differ from census");
@@ -1054,12 +1252,15 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
       const pendingMatch = routing === "weight" && pending?.routing === "weight"
         && live.stays === pending.stays && matchingWeights(pending.weights, 0);
       if (pendingMatch) {
-        adoptLive(pending.stays);
-        prev = state.applied[id];
+        // A previous write likely succeeded but its readback was interrupted.
+        // Stage the recovery; committing it before the budget gate would make a
+        // deferred round mutate applied/pending state without writing anything.
+        stagedAdopt = { stays: pending.stays };
+        prev = { routing: "weight", stays: pending.stays, weights: liveWeights };
       } else if (routing === "weight" && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
         adoptLive(stays);
         report.unchanged++;
-        return;
+        return "unchanged";
       } else {
         // Manual live weights changed since the last verified write. Preserve
         // them (no write this round), but adopt the live routing/stays/weights
@@ -1068,22 +1269,25 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
         adoptLive(live.stays);
         throw new Error("live weights differ from the last verified write");
       }
-    } else {
-      clearPending();
     }
     if (routing === "weight" && live.routing === routing && live.stays === stays && matchingWeights(weights, 0)) {
+      commitStaged();
       report.unchanged++;
       delete state.overrides[id];
       clearPending();
-      return;
+      return "unchanged";
     }
     if (routing === "weight" && prev?.routing === routing && prev.stays === stays
       && live.routing === routing && live.stays === stays && matchingWeights(weights, cfg.hysteresis)) {
+      commitStaged();
       report.unchanged++;
       delete state.overrides[id];
       clearPending();
-      return;
+      return "unchanged";
     }
+    if (!cfg.dryRun && budget && !budget.canSpend(2)) return "deferred";
+    commitStaged();
+    clearPending();
     if (!cfg.dryRun) {
       phase = `${routing}-write`;
       if (routing === "weight") {
@@ -1105,20 +1309,25 @@ async function applyGroupIntent(g, intent, cfg, state, report, now) {
     }
     report[routing === "weight" ? "tuned" : "overridden"]++;
     log(`${cfg.dryRun ? "[dry-run] " : ""}${id}: ${routing} ${stays}`);
+    return "done";
   } catch (err) {
     report.failures.push({ group: id, phase });
     log(`${id}: ${phase}: ${err.message}`);
+    return liveChecked ? "failed-checked" : "failed";
   }
 }
 
 // Never rewrite models from a partial list: order is a whole-group operation.
 // Read the daemon's full member list, exclude pattern/manual groups, then write
 // and read back. A host that cannot do this only skips the order write.
-async function prioritizeGroup(g, hard, cfg, state, report, now) {
+async function prioritizeGroup(g, hard, cfg, state, report, now, budget = null) {
   const id = g.cliId;
+  if (budget && !budget.canSpend(1)) return "deferred";
   let phase = "order-read";
+  let liveChecked = false;
   try {
-    const live = parseGroupLive(await runMagpie(["group", id], 30000));
+    const live = await readGroup(id);
+    liveChecked = true;
     if (!live.routing || live.routing === "manual" || live.patterns.length
       || !g.members.every(m => live.members.includes(m))) {
       throw new Error("group changed or incomplete");
@@ -1130,8 +1339,9 @@ async function prioritizeGroup(g, hard, cfg, state, report, now) {
       && group.members.length === ordered.length && ordered.every((m, i) => group.members[i] === m);
     if (matches(live)) {
       report.unchanged++;
-      return;
+      return "unchanged";
     }
+    if (!cfg.dryRun && budget && !budget.canSpend(2)) return "deferred";
     if (!cfg.dryRun) {
       // A failing CLI or readback may follow a successful save. Retain recovery
       // metadata without claiming a verified override in the report.
@@ -1141,38 +1351,44 @@ async function prioritizeGroup(g, hard, cfg, state, report, now) {
       phase = "order-write";
       await applyGroup(id, "order", null, ordered, stays);
       phase = "order-readback";
-      const saved = parseGroupLive(await runMagpie(["group", id], 30000));
+      const saved = await readGroup(id);
       if (!matches(saved)) throw new Error("group order readback mismatch");
     }
     report.overridden++;
     log(`${cfg.dryRun ? "[dry-run] " : ""}${id}: 临期保障 → order，置顶 ${hard.join(",")}`);
+    return "done";
   } catch (err) {
     report.failures.push({ group: id, phase });
     log(`${id}: ${phase} 失败 ${err?.message ?? err}`);
+    return liveChecked ? "failed-checked" : "failed";
   }
 }
 
-async function changeMembers(g, values, adding, report) {
+async function changeMembers(g, values, adding, report, budget = null) {
   const id = g.cliId, op = adding ? "add" : "prune";
+  if (budget && !budget.canSpend(1)) return "deferred";
   let phase = `${op}-read`;
+  let liveChecked = false;
   try {
     const before = await readGroup(id);
+    liveChecked = true;
     phase = `${op}-conflict`;
     if (!agreesWithCensus(g, before)) throw new Error("group changed since census");
     const expected = adding ? [...before.namedMembers, ...values] : before.namedMembers.filter(m => !values.includes(m));
+    if (budget && !budget.canSpend(2)) return "deferred";
     phase = `${op}-write`;
-    await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`]);
+    await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`], cliTimeouts.group);
     phase = `${op}-readback`;
     const saved = await readGroup(id);
     if (!unchangedAfterWrite(before, saved, expected)
       || expected.some(m => (before.weights[m] ?? 1) !== (saved.weights[m] ?? 1))) throw new Error("member readback mismatch");
     g.members = saved.members;
     g.unavailable = saved.unavailable;
-    return true;
+    return "done";
   } catch (err) {
     report.failures.push({ group: id, phase });
     log(`${id}: ${phase}: ${err.message}`);
-    return false;
+    return liveChecked ? "failed-checked" : "failed";
   }
 }
 
@@ -1214,9 +1430,10 @@ function patternMatches(pattern, id) {
 
 // 配置驱动 reconcile：把 config.manage 里声明的组/别名/规则对齐到 magpie。
 // 读现状 → diff → 变了才 group add/set / model name，没变不动。跑在 tick 里（Bun 侧有 CLI）。
-async function reconcileManaged(paths, cfg, log, conflicts = []) {
+async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) {
+  configureCli(cfg);
   const manage = cfg?.manage ?? {};
-  const report = { groups: 0, aliases: 0, patterns: 0, failures: [] };
+  const report = { groups: 0, aliases: 0, patterns: 0, deferred: 0, failures: [] };
   if (cfg.dryRun) return report;
   const blockedGroups = new Set(conflicts);
   const blockedPatterns = new Set();
@@ -1227,6 +1444,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
   };
   for (const [id, spec] of Object.entries(manage.groups ?? {})) {
     if (blockedGroups.has(id)) continue;
+    if (budget && !budget.canSpend(1)) { report.deferred++; break; }
     const models = (spec?.models ?? []).filter(Boolean);
     if (!models.length) continue;
     let phase = "managed-read";
@@ -1238,6 +1456,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
       // reorder cannot rewrite dynamic members.
       if (before.patterns.length > 0) continue;
       if (!groupNeedsChange(before, spec)) continue;
+      if (budget && !budget.canSpend(2)) { report.deferred++; break; }
       const remove = before.namedMembers.filter(m => !models.includes(m));
       const add = models.filter(m => !before.namedMembers.includes(m));
       phase = "managed-precondition";
@@ -1251,7 +1470,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
       if (spec.routing) args.push(`routing=${spec.routing}`);
       if (spec.stays) args.push(`stays=${spec.stays}`);
       phase = "managed-write";
-      await runMagpie(args);
+      await runMagpie(args, cliTimeouts.group);
       phase = "managed-readback";
       const saved = await readGroup(id);
       if (!unchangedAfterWrite(before, saved, models, spec.routing ?? before.routing, spec.stays ?? before.stays)) throw new Error("managed group readback mismatch");
@@ -1259,16 +1478,19 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
     } catch (err) { fail(blockedGroups, id, phase, err); }
   }
   for (const [target, alias] of Object.entries(manage.aliases ?? {})) {
+    if (budget && !budget.canSpend(1)) { report.deferred++; break; }
     try {
-      const curName = (await runMagpie(["model", "name", target], 20000)).trim();
+      const curName = (await runMagpie(["model", "name", target], cliTimeouts.aux)).trim();
       if (curName === alias) continue;
-      await runMagpie(["model", "name", target, alias], 20000);
-      if ((await runMagpie(["model", "name", target], 20000)).trim() !== alias) throw new Error("alias readback mismatch");
+      if (budget && !budget.canSpend(2)) { report.deferred++; break; }
+      await runMagpie(["model", "name", target, alias], cliTimeouts.aux);
+      if ((await runMagpie(["model", "name", target], cliTimeouts.aux)).trim() !== alias) throw new Error("alias readback mismatch");
       report.aliases++;
     } catch (err) { fail(blockedGroups, target, "alias", err); }
   }
   for (const [id, want] of Object.entries(manage.patterns ?? {})) {
     if (blockedPatterns.has(id)) continue;
+    if (budget && !budget.canSpend(1)) { report.deferred++; break; }
     let phase = "patterns-read";
     try {
       const cleaned = (Array.isArray(want) ? want : [want]).filter(Boolean).map(cleanPattern);
@@ -1279,8 +1501,9 @@ async function reconcileManaged(paths, cfg, log, conflicts = []) {
       const remove = before.patterns.filter(p => !patterns.includes(p));
       const add = patterns.filter(p => !before.patterns.includes(p));
       if (!remove.length && !add.length) continue;
+      if (budget && !budget.canSpend(2)) { report.deferred++; break; }
       phase = "patterns-write";
-      await runMagpie(["group", "set", id, ...add.map(p => `models+=${p}`), ...remove.map(p => `models-=${p}`)]);
+      await runMagpie(["group", "set", id, ...add.map(p => `models+=${p}`), ...remove.map(p => `models-=${p}`)], cliTimeouts.group);
       phase = "patterns-readback";
       const saved = await readGroup(id);
       if (!validGroupLive(saved) || saved.routing !== before.routing || saved.stays !== before.stays
@@ -1327,7 +1550,7 @@ function restoreModelSelectionArgs(pid, saved = {}) {
 // 308 次）。所以 pluginLeft 里有它就无限期保留；纯缺失也要连续这么多轮才清，清必留日志。
 const TEMP_QUOTA_MISSING_LIMIT = 12;
 
-async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders) {
+async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders, budget = null) {
   const skip = new Set(cfg.skipProviders ?? []);
   const accounts = await readJson(paths.accounts, null);
   const checkinManaged = new Set((accounts?.accounts ?? [])
@@ -1359,7 +1582,12 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
   };
   state.tempQuotaPaused ??= {};
   state.tempQuotaSkipped ??= {};
-  const result = { paused: [], resumed: [] };
+  const result = { paused: [], resumed: [], deferred: 0 };
+  const canAux = () => !budget || budget.canSpendMs(
+    Math.max(1, finite(cfg.scheduler?.rateReadEstimateMs, 10000)),
+    1,
+    Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3)),
+  );
   // providers.json 读不到（被非原子写/临时缺失）时既不能把记录当成「provider 已删除」
   // 清账，也不该发暂停/恢复命令：整轮等下一次。
   if (!(await loadProviders())) {
@@ -1393,8 +1621,9 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         continue;
       }
       if (cfg.dryRun) { log?.(`[dry-run] 迁移旧停调：magpie provider on ${pid}`); continue; }
+      if (!canAux()) { state.tempQuotaOff[pid] = rec; changed = true; result.deferred++; continue; }
       try {
-        await runMagpie(["provider", "on", pid], 30000);
+        await runMagpie(["provider", "on", pid], cliTimeouts.aux);
         if (!(await loadProviders())) {
           state.tempQuotaOff[pid] = rec; changed = true;
           log?.(`${pid}: 旧停调迁移后 providers.json 读不到，保留记录`);
@@ -1450,6 +1679,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         log(`[dry-run] ${whyPause}：magpie provider models ${pid} none（保持启用，仅不路由）`);
         continue;
       }
+      if (!canAux()) { result.deferred++; continue; }
       const saved = {
         models: Array.isArray(cur?.models) && cur.models.length ? [...cur.models] : null,
         bestInFamily: cur?.bestInFamily === true,
@@ -1462,7 +1692,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       changed = true;
       await persist();
       let cliErr = null;
-      try { await runMagpie(["provider", "models", pid, "none"], 30000); }
+      try { await runMagpie(["provider", "models", pid, "none"], cliTimeouts.aux); }
       catch (err) { cliErr = err; log?.(`暂停路由 ${pid} 命令失败：${err?.message ?? err}`); }
       const doc = await loadProviders();
       if (!doc) {
@@ -1550,7 +1780,8 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
             log(`[dry-run] ${pid}: 记录被重装重建、模型又全暴露，临时额度仍不足，重新暂停路由`);
             continue;
           }
-          try { await runMagpie(["provider", "models", pid, "none"], 30000); }
+          if (!canAux()) { result.deferred++; continue; }
+          try { await runMagpie(["provider", "models", pid, "none"], cliTimeouts.aux); }
           catch (err) { log?.(`重新暂停 ${pid} 失败：${err?.message ?? err}，保留记录下一轮再试`); continue; }
           const doc = await loadProviders();
           const after = doc ? providerOf(pid) : null;
@@ -1596,6 +1827,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       why = `临时额度 $${parsed.available} 已恢复`;
     }
     if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] ${why}：还原 ${pid} 的模型选择`); continue; }
+    if (!canAux()) { result.deferred++; continue; }
     const restored = restoreModelSelectionArgs(pid, recorded.saved ?? {});
     if (restored.error) {
       if (recorded.restoreError !== restored.error) {
@@ -1606,7 +1838,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       continue;
     }
     try {
-      await runMagpie(restored.args, 30000);
+      await runMagpie(restored.args, cliTimeouts.aux);
     } catch (err) {
       log?.(`恢复 ${pid} 失败：${err?.message ?? err}`);
       continue;
@@ -1643,7 +1875,7 @@ function resolveExpiringProviders(expiring, index) {
 
 export { collectLogWindow };
 
-async function applyContextRound(state, signals, index, cfg, now, log, dryRun) {
+async function applyContextRound(state, signals, index, cfg, now, log, dryRun, budget = null) {
   if (cfg.contexts.enabled === false || cfg.contexts.learn === false) return false;
   const learned = learnContexts(signals, index, state);
   const forgetMs = (cfg.contexts.forgetDays ?? 60) * 86_400_000;
@@ -1654,17 +1886,20 @@ async function applyContextRound(state, signals, index, cfg, now, log, dryRun) {
   }
   if (learned) log(`context: updated ${learned} provider/model windows`);
   if (!dryRun) {
-    const written = await writeContextsBack(state, cfg, log);
+    const written = await writeContextsBack(state, cfg, log, budget);
     if (written.length) log(`context: wrote ${written.join(", ")}`);
   }
   return true;
 }
 
 async function runOnce(paths, state, options = {}) {
+  const startedAt = performance.now();
   const raw = Object.hasOwn(options, "raw") ? options.raw : await readJson(paths.config, null);
   if (!raw || typeof raw !== "object") return "invalid-config";
   const cfg = withDefaults(raw);
   if (cfg.enabled !== true) return "disabled";
+  configureCli(cfg);
+  const budget = options.budget ?? createRunBudget(cfg, startedAt);
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
@@ -1677,7 +1912,7 @@ async function runOnce(paths, state, options = {}) {
     logFailure = err;
     log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
   }
-  const groups = parseGroupsCli(await runMagpie(["groups"], 30000));
+  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
   const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
   const providersDoc = await readJson(paths.providers, null);
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
@@ -1685,7 +1920,14 @@ async function runOnce(paths, state, options = {}) {
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
   if (!groups.length) {
     log("没解析到任何组");
-    if (!logFailure && options.contexts && await applyContextRound(workingState, signals, index, cfg, now, log, dryRun) && !dryRun) {
+    const schedulerActive = cfg.scheduler.budgetMs > 0 || cfg.scheduler.maxGroupsPerTick > 0;
+    const contextApplied = !logFailure && options.contexts
+      ? await applyContextRound(workingState, signals, index, cfg, now, log, dryRun, budget) : false;
+    if (!dryRun && (contextApplied || schedulerActive)) {
+      if (schedulerActive) {
+        workingState.lastRunAt = new Date(now).toISOString();
+        workingState.lastReport = { groups: 0, tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0, deferred: 0, skipReasons: {}, failures: [] };
+      }
       await writeJsonAtomic(paths.state, workingState);
     }
     return "no-groups";
@@ -1704,7 +1946,7 @@ async function runOnce(paths, state, options = {}) {
   // 仍留旧名），按 index（host 别名 / 唯一前缀）对到现在的 provider id，否则余额、
   // 权重打分和临时额度暂停都认不出来。
   resolveExpiringProviders(expiring, index);
-  const rates = await loadRates(paths, workingState, cfg, groupProviders);
+  const rates = await loadRates(paths, workingState, cfg, groupProviders, budget);
   // 每个到期条目的停调阈值 = max(小下限, 该 provider 的单次调用成本)：临时额度低于
   // 「一次调用」就停，不留到 0 去扣永久额度。日志窗口不可用时单次成本未知：
   // 本轮明确标记成本未知并跳过打分/权重/置顶，但不据此新暂停任何临时额度站；
@@ -1722,7 +1964,9 @@ async function runOnce(paths, state, options = {}) {
       if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
     }
   }
-  await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders);
+  const quotaResult = await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders, budget);
+  if (quotaResult.deferred) log(`temp quota: budget deferred ${quotaResult.deferred} transitions`);
+  const quotaBudgetBlocked = quotaResult.deferred > 0;
 
   workingState.applied ??= {};
   workingState.overrides ??= {};
@@ -1730,7 +1974,7 @@ async function runOnce(paths, state, options = {}) {
   const skip = new Set(cfg.skipProviders ?? []);
 
   const skipReasons = { empty: 0, manual: 0, outsideScope: 0, excludedProvider: 0, single: 0, incomplete: 0 };
-  const report = { groups: groups.length, tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0, skipReasons, failures: [] };
+  const report = { groups: groups.length, tuned: 0, unchanged: 0, overridden: 0, pruned: 0, added: 0, skipped: 0, deferred: 0, skipReasons, failures: [] };
   const recordSkip = reason => { skipReasons[reason]++; report.skipped++; };
   const intents = [];
   const listMaxAgeMs = Math.max(1, Number(cfg.staleProviderListMaxHours) || 24) * 3600_000;
@@ -1747,13 +1991,50 @@ async function runOnce(paths, state, options = {}) {
     if (seenGroups.has(cliId)) duplicateGroups.add(cliId);
     seenGroups.add(cliId);
   }
+  const candidates = [];
   for (const g of groups) {
     if (duplicateGroups.has(g.cliId)) { recordSkip("incomplete"); continue; }
     if (!g.members.length) { recordSkip("empty"); continue; }
     if (g.routing === "manual") { recordSkip("manual"); continue; }
     if (only.size && !only.has(g.cliId)) { recordSkip("outsideScope"); continue; }
     if (g.members.every((m) => skip.has(m.split("/")[0]))) { recordSkip("excludedProvider"); continue; }
+    candidates.push(g);
+  }
+  const maxPerTick = Math.max(0, finite(cfg.scheduler?.maxGroupsPerTick, 0));
+  const schedulerActive = maxPerTick > 0 || budget.enabled;
+  const activity = groupTraceActivity(routeRows, now, cfg);
+  const expiringProviders = new Set(cfg.scheduler?.prioritizeExpiring === false ? [] : expiring
+    .filter((e) => e.costKnown !== false && e.usd >= cfg.expiring.minUsd && !e.depleted
+      && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
+    .map((e) => e.providerId));
+  let liveGroups = 0;
+  let budgetCap = 0;
+  if (budget.enabled) {
+    const perRead = budget.estimateMs() * 1.1 + cfg.scheduler.budgetMarginMs;
+    budgetCap = perRead > 0 ? Math.floor(Math.max(0, budget.remainingMs()) / perRead) : 0;
+  }
+  const selectionCap = maxPerTick > 0
+    ? (budget.enabled ? Math.min(maxPerTick, budgetCap) : maxPerTick)
+    : budgetCap;
+  const ordered = schedulerActive
+    ? orderGroupCandidates(candidates, { activity, expiringProviders, state: workingState, now,
+      cfg: { ...cfg, scheduler: { ...cfg.scheduler, maxGroupsPerTick: selectionCap } } })
+    : candidates;
+  const markChecked = (id) => {
+    workingState.groupSchedule ??= { checkedAt: {} };
+    workingState.groupSchedule.checkedAt ??= {};
+    workingState.groupSchedule.checkedAt[id] = new Date(now).toISOString();
+  };
+  for (const g of ordered) {
     const isPatternGroup = (g.patterns?.length ?? 0) > 0;
+    let liveStarted = false;
+    const canLive = () => {
+      if (quotaBudgetBlocked) return false;
+      if (!liveStarted && maxPerTick > 0 && liveGroups >= maxPerTick) return false;
+      if (!budget.canSpend(1)) return false;
+      if (!liveStarted) { liveStarted = true; liveGroups++; }
+      return true;
+    };
 
     // 上游已下线的成员：连续两轮确认后从自动组摘掉（手动组不动；pattern 组的成员
     // 由 magpie 每次读组时按当前服务目录实时算出，只摘「显式命名且不被 pattern 覆盖」的）。
@@ -1770,7 +2051,15 @@ async function runOnce(paths, state, options = {}) {
           // magpie 不允许把组摘空（"a group needs a model in it"），留给用户自己 group rm。
           log(`${g.cliId}: 成员全部已下线（${prune.join(",")}），保留组不动`);
         } else {
-          if (!cfg.dryRun && !await changeMembers(g, prune, false, report)) continue;
+          if (!cfg.dryRun) {
+            if (!canLive()) { report.deferred++; continue; }
+            const changed = await changeMembers(g, prune, false, report, budget);
+            if (changed === "deferred") { report.deferred++; continue; }
+            if (changed !== "done") {
+              if (changed === "failed-checked") markChecked(g.cliId);
+              continue;
+            }
+          }
           if (cfg.dryRun) g.members = remainingAll;
           const appliedWeights = workingState.applied?.[g.cliId]?.weights;
           if (appliedWeights) for (const m of prune) delete appliedWeights[m];
@@ -1789,9 +2078,15 @@ async function runOnce(paths, state, options = {}) {
       else if (watch.members.length) workingState.addWatch[g.cliId] = watch;
       else if (!watch.failedAt) delete workingState.addWatch[g.cliId];
       if (ready.length) {
-        if (!cfg.dryRun && !await changeMembers(g, ready, true, report)) {
-          workingState.addWatch[g.cliId] = { ...watch, at: now, failedAt: now };
-          continue;
+        if (!cfg.dryRun) {
+          if (!canLive()) { report.deferred++; continue; }
+          const changed = await changeMembers(g, ready, true, report, budget);
+          if (changed === "deferred") { report.deferred++; continue; }
+          if (changed !== "done") {
+            workingState.addWatch[g.cliId] = { ...watch, at: now, failedAt: now };
+            if (changed === "failed-checked") markChecked(g.cliId);
+            continue;
+          }
         }
         if (cfg.dryRun) g.members = [...g.members, ...ready];
         delete workingState.addWatch[g.cliId];
@@ -1801,6 +2096,7 @@ async function runOnce(paths, state, options = {}) {
 
     if (g.members.length < 2) {
       delete workingState.shrinkWatch?.[g.cliId];
+      if (schedulerActive) markChecked(g.cliId);
       recordSkip("single");
       continue;
     }
@@ -1814,6 +2110,7 @@ async function runOnce(paths, state, options = {}) {
     else delete workingState.shrinkWatch[g.cliId];
     if (guard.skip) {
       log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
+      if (schedulerActive) markChecked(g.cliId);
       recordSkip("incomplete");
       continue;
     }
@@ -1830,14 +2127,18 @@ async function runOnce(paths, state, options = {}) {
 
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
-      await prioritizeGroup(g, hard, cfg, workingState, report, now);
+      if (!canLive()) { report.deferred++; continue; }
+      const result = await prioritizeGroup(g, hard, cfg, workingState, report, now, budget);
+      if (result === "deferred") { report.deferred++; continue; }
+      if (schedulerActive && result !== "failed") markChecked(g.cliId);
       continue;
     }
     if (logFailure) {
+      if (schedulerActive) markChecked(g.cliId);
       recordSkip("incomplete");
       continue;
     }
-
+    if (!canLive()) { report.deferred++; continue; }
     const shares = actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150);
     // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
     // 长上下文的留 turn（一轮之内不换，省缓存）。
@@ -1862,18 +2163,35 @@ async function runOnce(paths, state, options = {}) {
     };
     const weights = {};
     for (const r of rows) if (!skip.has(r.pid)) weights[r.member] = r.weight;
-    if (!Object.keys(weights).length) { recordSkip("excludedProvider"); continue; }
+    if (!Object.keys(weights).length) {
+      if (schedulerActive) markChecked(g.cliId);
+      recordSkip("excludedProvider");
+      continue;
+    }
     intents.push([g, groupIntent(g, weights, stays)]);
   }
   for (const [group, intent] of intents) {
-    await applyGroupIntent(group, intent, cfg, workingState, report, now);
+    const result = await applyGroupIntent(group, intent, cfg, workingState, report, now, budget);
+    if (result === "deferred") report.deferred++;
+    else if (schedulerActive && result !== "failed") markChecked(group.cliId);
+  }
+  if (schedulerActive && workingState.groupSchedule?.checkedAt) {
+    const known = new Set(groups.map(g => g.cliId));
+    for (const id of Object.keys(workingState.groupSchedule.checkedAt)) {
+      if (!known.has(id)) delete workingState.groupSchedule.checkedAt[id];
+    }
+  }
+  const effectiveCap = selectionCap > 0 ? selectionCap : (maxPerTick > 0 ? maxPerTick : Infinity);
+  if (schedulerActive && effectiveCap === 1 && liveGroups > 0 && ordered.length > 1) {
+    workingState.groupSchedule ??= { checkedAt: {} };
+    workingState.groupSchedule.coldTurn = !workingState.groupSchedule.coldTurn;
   }
 
-  if (options.contexts && !logFailure) await applyContextRound(workingState, signals, index, cfg, now, log, dryRun);
+  if (options.contexts && !logFailure) await applyContextRound(workingState, signals, index, cfg, now, log, dryRun, budget);
   workingState.lastRunAt = new Date(now).toISOString();
   workingState.lastReport = report;
   if (!dryRun) await writeJsonAtomic(paths.state, workingState);
-  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}`);
+  log(`本轮：调整 ${report.tuned}，未变 ${report.unchanged}，临期保障 ${report.overridden}，摘除下线 ${report.pruned}，补入新增 ${report.added}，跳过 ${report.skipped}，延后 ${report.deferred}`);
   return report;
 }
 
@@ -1940,9 +2258,9 @@ async function releaseLease(lease) {
 // 不再带 provider 入口（package.json 只留 magpie.hooks）→ 不进供应商列表。
 // ---------------------------------------------------------------------------
 export {
-  runOnce, acquireLease, releaseLease, pathsOf, withDefaults, readJson, writeJsonAtomic,
+  runOnce, acquireLease, releaseLease, pathsOf, withDefaults, readJson, writeJsonAtomic, createRunBudget,
   runMagpie, loadExpiring, readUsageRows, buildProviderIndex, resolvePid,
-  parseGroupsCli, parseGroupLive, applyGroup, usageStats,
+  parseGroupsCli, parseGroupLive, applyGroup, applyGroupIntent, usageStats,
   learnContexts, learnContextRow, parseContextRefusal, isContextRefusal,
   estimateInputTokens, enforceContextBody, writeContextsBack,
   parseTempQuotaDisplay, reconcileManaged, groupNeedsChange, estimateCallCost,
@@ -1950,4 +2268,4 @@ export {
 };
 export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern };
+export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };

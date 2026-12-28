@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { pathsOf, reconcileManaged, runOnce } from './tuner-core.mjs';
+import { pathsOf, reconcileManaged, runOnce, withDefaults, applyGroupIntent, parseGroupsCli, __test } from './tuner-core.mjs';
 
 // Only replace the external CLI. Exercise the real scheduler and persisted state.
 async function fixture(t, groups, cfg = {}) {
@@ -24,6 +24,8 @@ cd "$(dirname "$0")" || exit 1
 printf '%s\\n' "$*" >> calls
 case "$1 $2" in
   'groups ') cat groups ;;
+  'provider a') exit 1 ;;
+  'provider b') printf 'b · 1x\\n' ;;
   'provider '*) exit 0 ;;
   'group set')
     case "$3" in
@@ -35,7 +37,18 @@ case "$1 $2" in
       auto/order-extra) : > ordered ;;
       auto/pending)
         if test -f stage1; then : > stage2; else : > stage1; fi ;;
+      auto/slow) : > slow-written ;;
     esac ;;
+  'group auto/exp'|'group auto/cold'|'group auto/4')
+    printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
+  'group auto/rate') printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
+  'group auto/slowpending')
+    sleep 0.3
+    printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
+  'group auto/slow')
+    sleep 0.3
+    printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 1\n       2 b/m  B · weight 1\n' ;;
+  'group auto/readfail') exit 1 ;;
   'group auto/bad'|'group auto/reject'|'group auto/pin')
     if test "$2" = auto/pin && test -f pinned; then
       printf 'routing order\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B\\n'
@@ -302,4 +315,206 @@ test('dry run leaves the input state and group configuration untouched', async t
   assert.deepEqual(state, {});
   await assert.rejects(readFile(paths.state), { code: 'ENOENT' });
   assert.doesNotMatch(await calls(), /group set/);
+});
+
+test('slow-host scheduler limits live group reads and fairly rotates deferred groups', async t => {
+  const groups = Array.from({ length: 5 }, (_, i) => `Stable ${i}  auto/stable-${i} weight · stays turn a/m · b/m`);
+  const { paths, calls } = await fixture(t, groups, { scheduler: { maxGroupsPerTick: 2 } });
+  const state = {};
+  const groupReads = async () => (await calls()).split('\n').filter(line => line.startsWith('group auto/'));
+
+  const first = await runOnce(paths, state);
+  assert.deepEqual(await groupReads(), ['group auto/stable-0', 'group auto/stable-1']);
+  assert.equal(first.unchanged, 2);
+  assert.equal(first.deferred, 3);
+
+  const second = await runOnce(paths, state);
+  assert.deepEqual(await groupReads(), [
+    'group auto/stable-0', 'group auto/stable-1',
+    'group auto/stable-2', 'group auto/stable-3',
+  ]);
+  assert.equal(second.deferred, 3);
+  assert.ok(state.groupSchedule.checkedAt['auto/stable-2']);
+  assert.ok(state.groupSchedule.checkedAt['auto/stable-3']);
+});
+
+test('slow-host timeouts and scheduler defaults are explicit', () => {
+  const cfg = withDefaults({ scheduler: { budgetMs: 180000, maxGroupsPerTick: 4 } });
+  assert.equal(cfg.scheduler.groupsTimeoutMs, 180000);
+  assert.equal(cfg.scheduler.groupTimeoutMs, 60000);
+  assert.equal(cfg.scheduler.budgetMs, 180000);
+  assert.equal(cfg.scheduler.maxGroupsPerTick, 4);
+  const off = withDefaults({});
+  assert.equal(off.scheduler.budgetMs, 0);
+  assert.equal(off.scheduler.maxGroupsPerTick, 0);
+  const malformed = withDefaults({ scheduler: { groupsTimeoutMs: null, groupTimeoutMs: '', prioritizeExpiring: null } });
+  assert.equal(malformed.scheduler.groupsTimeoutMs, 180000);
+  assert.equal(malformed.scheduler.groupTimeoutMs, 60000);
+  assert.equal(malformed.scheduler.prioritizeExpiring, true);
+});
+
+test('a failed live read never writes group weights', async t => {
+  const { paths, calls } = await fixture(t, ['ReadFail  auto/readfail  weight · stays turn a/m · b/m']);
+  const report = await runOnce(paths, {});
+  assert.deepEqual(report.failures, [{ group: 'auto/readfail', phase: 'weight-read' }]);
+  assert.equal(report.tuned, 0);
+  assert.doesNotMatch(await calls(), /group set auto\/readfail/);
+});
+
+test('the tick budget defers a weight write after a slow live read', async t => {
+  const { dir, paths, calls } = await fixture(t, ['Slow  auto/slow  weight · stays turn a/m · b/m'], {
+    scheduler: { budgetMs: 1200, groupReadEstimateMs: 700, budgetMarginMs: 0, maxGroupsPerTick: 4 },
+  });
+  const state = {};
+  const report = await runOnce(paths, state);
+  assert.equal(report.deferred, 1);
+  assert.equal(report.tuned, 0);
+  assert.equal(report.unchanged, 0);
+  assert.deepEqual(report.failures, []);
+  assert.equal(state.groupSchedule?.checkedAt?.['auto/slow'], undefined);
+  const lines = (await calls()).split('\n');
+  assert.ok(lines.includes('group auto/slow'));
+  assert.ok(!lines.some(line => line.startsWith('group set auto/slow')));
+  await assert.rejects(readFile(join(dir, 'slow-written')), { code: 'ENOENT' });
+});
+
+test('background rotation keeps a slot when active groups exceed the tick cap', async t => {
+  const groups = Array.from({ length: 5 }, (_, i) => `Stable ${i}  auto/stable-${i} weight · stays turn a/m · b/m`);
+  const { paths, calls } = await fixture(t, groups, { scheduler: { maxGroupsPerTick: 2 } });
+  const now = Date.now();
+  await mkdir(paths.routing, { recursive: true });
+  const at = new Date(now - 1000).toISOString();
+  const rows = [1, 2, 3].map(i => JSON.stringify({
+    time: at, id: i, group: { ref: `auto/stable-${i}` }, model: 'm', status: 200,
+    tries: [{ id: 'a', model: 'm', status: 200 }],
+  }));
+  await writeFile(join(paths.routing, `${at.slice(0, 10)}.jsonl`), rows.join('\n') + '\n');
+  const checkedAt = Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, now - 60_000]));
+  const state = { groupSchedule: { checkedAt } };
+  await runOnce(paths, state);
+  const selected = [...new Set((await calls()).split('\n').filter(line => line.startsWith('group auto/')))];
+  assert.equal(selected.length, 2);
+  assert.ok(selected.includes('group auto/stable-1'));
+  assert.ok(selected.includes('group auto/stable-0'));
+});
+
+test('single-group cap alternates hot work with the cold rotation slot', async t => {
+  const groups = [
+    'Active  auto/active  weight · stays turn a/m · b/m',
+    'Cold  auto/cold  weight · stays turn a/m · b/m',
+  ];
+  const { paths, calls } = await fixture(t, groups, { scheduler: { maxGroupsPerTick: 1 } });
+  const at = new Date(Date.now() - 1000).toISOString();
+  await mkdir(paths.routing, { recursive: true });
+  await writeFile(join(paths.routing, `${at.slice(0, 10)}.jsonl`), JSON.stringify({
+    time: at, id: 1, group: { ref: 'auto/active' }, tries: [{ id: 'a', model: 'm', status: 200 }],
+  }) + '\n');
+  const state = {};
+  await runOnce(paths, state);
+  assert.ok((await calls()).includes('group auto/active'));
+  assert.equal(state.groupSchedule.coldTurn, true);
+  await runOnce(paths, state);
+  assert.ok((await calls()).includes('group auto/cold'));
+  assert.equal(state.groupSchedule.coldTurn, false);
+});
+
+test('scheduler gives expiring providers a priority slot even when hard order is off', async t => {
+  const { paths, calls } = await fixture(t, [
+    'Cold  auto/cold  weight · stays turn c/m · d/m',
+    'Expiring  auto/exp  weight · stays turn a/m · b/m',
+  ], {
+    scheduler: { maxGroupsPerTick: 1 },
+    expiring: { hardPriority: false, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }] },
+  });
+  await runOnce(paths, {});
+  const first = (await calls()).split('\n').find(line => line.startsWith('group auto/'));
+  assert.equal(first, 'group auto/exp');
+});
+
+test('group.id traces are normalized to auto group refs for failure priority', async t => {
+  const { paths, calls } = await fixture(t, [
+    'Cold  auto/cold  weight · stays turn a/m · b/m',
+    'Failed  auto/4  weight · stays turn a/m · b/m',
+  ], { scheduler: { maxGroupsPerTick: 1 } });
+  const at = new Date(Date.now() - 1000).toISOString();
+  await mkdir(paths.routing, { recursive: true });
+  await writeFile(join(paths.routing, `${at.slice(0, 10)}.jsonl`), JSON.stringify({
+    time: at, id: 42, group: { id: 4 }, tries: [{ id: 'a', model: 'm', status: 503 }],
+  }) + '\n');
+  await runOnce(paths, {});
+  const first = (await calls()).split('\n').find(line => line.startsWith('group auto/'));
+  assert.equal(first, 'group auto/4');
+});
+
+test('budget deferral preserves pending recovery state and performs no write', async t => {
+  const { paths, calls } = await fixture(t, ['Pending  auto/slowpending  weight · stays turn a/m · b/m']);
+  const state = {
+    applied: { 'auto/slowpending': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } },
+    pendingWeights: { 'auto/slowpending': { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } } },
+  };
+  const report = { tuned: 0, unchanged: 0, overridden: 0, failures: [] };
+  let checks = 0;
+  const budget = { canSpend: () => ++checks === 1 };
+  const cfg = withDefaults({ enabled: true });
+  const group = parseGroupsCli('Pending  auto/slowpending  weight · stays turn a/m · b/m')[0];
+  const result = await applyGroupIntent(group, { routing: 'weight', stays: 'turn', members: group.members, weights: { 'a/m': 24, 'b/m': 8 } }, cfg, state, report, Date.now(), budget);
+  assert.equal(result, 'deferred');
+  assert.equal(checks, 2);
+  assert.deepEqual(state.applied['auto/slowpending'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(state.pendingWeights['auto/slowpending'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.equal(state.overrides?.['auto/slowpending'], undefined);
+  assert.equal(state.groupSchedule?.checkedAt?.['auto/slowpending'], undefined);
+  assert.deepEqual(report.failures, []);
+  assert.doesNotMatch(await calls(), /group set/);
+});
+
+test('stale provider-rate reads back off and do not monopolize the next tick', async t => {
+  const { paths, calls } = await fixture(t, ['Rate  auto/rate  weight · stays turn a/m · b/m'], {
+    scheduler: { maxRateReadsPerTick: 1 },
+  });
+  const state = {};
+  await runOnce(paths, state);
+  const firstCalls = (await calls()).split('\n');
+  assert.ok(firstCalls.includes('provider a'));
+  assert.equal(state.rateProbeFailures.a.attempts, 1);
+  await runOnce(paths, state);
+  const allCalls = (await calls()).split('\n');
+  assert.equal(allCalls.filter(line => line === 'provider a').length, 1);
+  assert.equal(allCalls.filter(line => line === 'provider b').length, 1);
+  assert.ok(state.rates.b);
+});
+
+test('only actionable upstream statuses preempt cold groups', () => {
+  const now = Date.now();
+  const traces = [400, 408, 429, 499, 503].map((status, i) => ({
+    time: new Date(now - i).toISOString(), group: { ref: `auto/g${status}` },
+    tries: [{ status }],
+  }));
+  const activity = __test.groupTraceActivity(traces, now, withDefaults({}));
+  assert.equal(activity.get('auto/g400').lastFailureAt, 0);
+  assert.equal(activity.get('auto/g499').lastFailureAt, 0);
+  assert.ok(activity.get('auto/g408').lastFailureAt > 0);
+  assert.ok(activity.get('auto/g429').lastFailureAt > 0);
+  assert.ok(activity.get('auto/g503').lastFailureAt > 0);
+});
+
+test('recent failures preempt cold groups without starving the background rotation', async t => {
+  const groups = Array.from({ length: 5 }, (_, i) => `Stable ${i}  auto/stable-${i} weight · stays turn a/m · b/m`);
+  const { paths, calls } = await fixture(t, groups, { scheduler: { maxGroupsPerTick: 2 } });
+  const now = Date.now();
+  await mkdir(paths.routing, { recursive: true });
+  const at = new Date(now - 1000).toISOString();
+  await writeFile(paths.usage, JSON.stringify({ t: at, route_id: 987, provider: 'a', model: 'm', status: 503, in: 0, out: 0 }) + '\n');
+  await writeFile(join(paths.routing, `${at.slice(0, 10)}.jsonl`), JSON.stringify({
+    time: at, id: 987, group: { ref: 'auto/stable-4' }, model: 'm', status: 503,
+    tries: [{ id: 'a', model: 'm', status: 503 }],
+  }) + '\n');
+  const checkedAt = Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, now - 60_000]));
+  const state = {
+    applied: Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } }])),
+    groupSchedule: { checkedAt },
+  };
+  await runOnce(paths, state);
+  const selected = [...new Set((await calls()).split('\n').filter(line => line.startsWith('group auto/')))];
+  assert.deepEqual(selected, ['group auto/stable-4', 'group auto/stable-0']);
 });

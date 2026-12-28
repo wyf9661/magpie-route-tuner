@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   pathsOf, withDefaults, readJson,
-  runOnce, acquireLease, releaseLease, enforceContextBody, reconcileManaged,
+  runOnce, acquireLease, releaseLease, enforceContextBody, reconcileManaged, createRunBudget,
 } from "./tuner-core.mjs";
 
 const log = (...a) => console.log("[route-tuner]", ...a);
@@ -78,6 +78,7 @@ async function tick() {
   try {
     const raw = await readJson(paths.config, null);
     const cfg = withDefaults(raw);
+    const budget = createRunBudget(cfg);
     if (cfg.enabled === true && cfg.dryRun !== true) {
       lease = await acquireLease(paths);
       if (!lease) return;
@@ -86,7 +87,7 @@ async function tick() {
     let report;
     if (cfg.enabled === true) {
       try {
-        report = await runOnce(paths, state, { raw, contexts: true });
+        report = await runOnce(paths, state, { raw, contexts: true, budget });
       } catch (err) {
         log("tick aborted:", err.message);
         state = (await readJson(paths.state, null)) ?? {};
@@ -99,7 +100,8 @@ async function tick() {
       // Tuning failures (weight/order/membership) are scoped to that group's
       // round; managed reconciliation has its own pre-read and readback and
       // must not be blocked by an unrelated weight failure.
-      await reconcileManaged(paths, cfg, log);
+      const managed = await reconcileManaged(paths, cfg, log, [], budget);
+      if (managed.deferred) log(`manage: budget deferred ${managed.deferred} entries`);
     }
   } catch (e) {
     log("tick 失败:", e?.message ?? e);

@@ -118,7 +118,7 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     const recovered = successStreak >= recoverySuccesses;
     const degraded = failing && !recovered;
     const credit = credits?.get(pid) ?? null;
-    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,successStreak,lastFailureAt,balance:balances.get(pid)??null,credit,rate:rates.get(pid)??1};
+    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples:s.samples??[],available,degraded,successStreak,lastFailureAt,failures:Math.max(0,Number(s.failures??0)),balance:balances.get(pid)??null,credit,rate:rates.get(pid)??1};
   });
   // A small group prior keeps one lucky first success from jumping over mature members.
   const priorN = rows.reduce((n, r) => n + Math.max(0, Number(r.n) || 0), 0);
@@ -221,6 +221,18 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       const base=Math.max(0,Number(cfg.restingWeight ?? 2));
       const top=Math.max(base,cfg.minWeight);
       r.weight=clamp(Math.round(r.calls === 0 ? cfg.minWeight : base+(top-base)*(steps/recoverySuccesses)),1,1000);
+      // Mirror magpie's own rest (1min, longer on repeats): a degraded site
+      // with no success since its last failure only gets weight 1 until an
+      // exponential probe interval (5,10,20,... capped) has elapsed, so an
+      // unstable upstream is probed occasionally instead of retried at
+      // restingWeight all day. Any success clears the backoff via steps>0.
+      if (r.degraded && steps === 0 && r.lastFailureAt) {
+        const baseMin=Math.max(0,Number(health.probeBackoffBaseMinutes ?? 5));
+        const capMin=Math.max(baseMin,Number(health.probeBackoffCapMinutes ?? 60));
+        const over=Math.max(0,(r.failures??0)-Math.max(1,Number(health.failureStreak ?? 3)));
+        r.probeBackoffMinutes=Math.min(capMin,baseMin*Math.pow(2,over));
+        if (now-r.lastFailureAt < r.probeBackoffMinutes*60_000) r.weight=1;
+      }
     } else {
       r.weight=clamp(Math.round(high*Math.pow(r.score/best,cfg.gamma)),cfg.minWeight,high);
       if (r.okCount < warmupSuccesses) r.weight=Math.min(r.weight,Math.round(cfg.minWeight*warmupMaxRatio));

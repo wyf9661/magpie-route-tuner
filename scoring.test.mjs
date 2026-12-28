@@ -118,7 +118,7 @@ test('a recent failure burst still degrades',()=>{
  const now=Date.now();
  const r=run({stats:{poor:{...good,n:52,ok:41,calls:94,okCount:75,failures:3,successStreak:0,lastFailureAt:now-60_000},rich:good}});
  assert.equal(by(r,'poor').degraded,true);
- assert.equal(by(r,'poor').weight,4);
+ assert.equal(by(r,'poor').weight,1);
 });
 test('a low windowed rate stays degraded even after the streak is stale',()=>{
  const now=Date.now();
@@ -451,4 +451,17 @@ test('parseGroupLive parses decimal weights without truncating them', () => {
     'caic-metapi/deepseek-v4.1-flash': 12.25,
     'foo/bar': 1.5,
   });
+});
+
+test('degraded site inside probe backoff drops to weight one, then probes again',()=>{
+ const recent={...good,ok:90,okCount:90,failures:5,successStreak:0,lastFailureAt:Date.now()-60_000};
+ const r1=run({stats:{poor:recent,rich:good}});
+ assert.equal(by(r1,'poor').degraded,true);assert.equal(by(r1,'poor').weight,1);
+ assert.equal(by(r1,'poor').probeBackoffMinutes,20);
+ const old={...recent,lastFailureAt:Date.now()-30*60_000};
+ const r2=run({stats:{poor:old,rich:good}});
+ assert.equal(by(r2,'poor').weight,4);
+ const recovering={...recent,successStreak:1};
+ const r3=run({stats:{poor:recovering,rich:good}});
+ assert.ok(by(r3,'poor').weight>1);
 });

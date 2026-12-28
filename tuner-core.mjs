@@ -90,7 +90,7 @@ const DEFAULTS = {
   hysteresis: 2,
   exponents: { quality: 1.0, balance: 1.0, price: 1.0 },
   metrics: { minSamples: 5, weights: { ttft: 0.35, firstText: 0.15, duration: 0.2, endToEnd: 0.15, speed: 0.15 } },
-  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3 },
+  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3, probeBackoffBaseMinutes: 5, probeBackoffCapMinutes: 60 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
   expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },

@@ -267,6 +267,82 @@ test('loadServedModels reads the page state, picks and the plugin listing as a v
  } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
+test('loadServedModels marks a fresh plugin list failure with no endpoint',async()=>{
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=await mkdtemp(join(tmpdir(),'rt-endpoint-'));
+ try {
+  const now=new Date().toISOString();
+  const statePath=join(dir,'providers-state.json');
+  await writeFile(statePath,JSON.stringify({providers:{providers:[
+   {id:'broken-plugin',models:[{id:'gpt-test',on:true}],ready:true,off:false,fetched:now,
+    chat:'',responses:'',anthropic:'',listError:'model list failed'},
+   {id:'empty-broken-plugin',models:[],ready:true,off:false,fetched:now,
+    chat:'',responses:'',anthropic:'',listError:'model list failed'},
+  ]}}));
+  const served=await __test.loadServedModels({stateCache:statePath});
+  assert.equal(served.get('broken-plugin').endpointUnavailable,true);
+  assert.equal(served.get('empty-broken-plugin').endpointUnavailable,true);
+ } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('staleMembers finds a picked model with a fresh endpointless list failure',()=>{
+ const now=Date.now();
+ const served=new Map([['broken-plugin',{
+  models:new Set(['gpt-test']),modelsLower:new Set(['gpt-test']),on:new Set(['gpt-test']),
+  ready:true,off:false,fetched:now,extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),
+  endpointUnavailable:true,
+ }]]);
+ const out=__test.staleMembers({members:['broken-plugin/gpt-test'],unavailable:new Set()},served,now);
+ assert.deepEqual(out.map(x=>x.member),['broken-plugin/gpt-test']);
+ assert.equal(out[0].reason,'endpoint');
+});
+
+test('staleMembers finds a member from an empty endpointless plugin list',()=>{
+ const now=Date.now();
+ const served=new Map([['empty-broken-plugin',{
+  models:new Set(),modelsLower:new Set(),on:new Set(),ready:true,off:false,fetched:now,
+  extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),endpointUnavailable:true,
+ }]]);
+ const out=__test.staleMembers({members:['empty-broken-plugin/gpt-test'],unavailable:new Set()},served,now);
+ assert.deepEqual(out.map(x=>x.member),['empty-broken-plugin/gpt-test']);
+ assert.equal(out[0].reason,'endpoint');
+});
+
+test('missingServedMembers does not re-add an endpointless plugin provider',()=>{
+ const now=Date.now();
+ const served=new Map([['broken-plugin',{
+  models:new Set(['gpt-test']),modelsLower:new Set(['gpt-test']),on:new Set(['gpt-test']),
+  ready:true,off:false,fetched:now,extra:new Set(),extraLower:new Set(),endpointUnavailable:true,
+ }],['healthy-plugin',{
+  models:new Set(['gpt-test']),modelsLower:new Set(['gpt-test']),on:new Set(['gpt-test']),
+  ready:true,off:false,fetched:now,extra:new Set(),extraLower:new Set(),endpointUnavailable:false,
+ }]]);
+ const out=__test.missingServedMembers({members:['existing/gpt-test']},served,now);
+ assert.deepEqual(out.map(x=>x.member),['healthy-plugin/gpt-test']);
+});
+
+test('a list error with a configured endpoint is not treated as endpointless',async()=>{
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=await mkdtemp(join(tmpdir(),'rt-endpoint-ok-'));
+ try {
+  const now=new Date().toISOString();
+  const statePath=join(dir,'providers-state.json');
+  await writeFile(statePath,JSON.stringify({providers:{providers:[
+   {id:'recovering-plugin',models:[{id:'gpt-test',on:true}],ready:true,off:false,fetched:now,
+    chat:'',responses:'plugin://recovering-plugin/v1',anthropic:'',listError:'stale list warning'},
+   {id:'decide-plugin',models:[{id:'judge',on:true}],ready:true,off:false,fetched:now,
+    chat:'',responses:'',anthropic:'',decide:'plugin://decide-plugin/v1',listError:'stale list warning'},
+  ]}}));
+  const served=await __test.loadServedModels({stateCache:statePath});
+  assert.equal(served.get('recovering-plugin').endpointUnavailable,false);
+  assert.equal(served.get('decide-plugin').endpointUnavailable,false);
+ } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
 test('sameModelId matches magpie auto-group merging',()=>{
  assert.equal(__test.sameModelId('anthropic/claude-sonnet-5'),'claude-sonnet-5');
  assert.equal(__test.sameModelId('claude-opus-5.5'),'claude-opus-5-5');

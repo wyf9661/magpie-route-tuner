@@ -345,9 +345,10 @@ function shrinkGuard(prevWeights, members, watch) {
 // 所以上游把模型下掉后，旧成员还留在组里、权重照样把它选出来，请求到上游就报
 // "无可用渠道"。这里只认 magpie 页面状态缓存里每个 provider 的模型全表
 // （~/.cache/magpie/providers-state.json，providers[].models，带 ready/off/fetched，
-// 按每个 provider 自己的 fetched 新鲜度判）；config/plugin-providers.json 与
-// providers.json 的 picks 只用作「保守否决」：那两处还有这个模型就不摘，避免用一份
-// 更旧的清单把活成员判死。
+// 按每个 provider 自己的 fetched 新鲜度判）。config/plugin-providers.json 与
+// providers.json 的 picks 只用作「保守否决」：那两处还有这个模型时，不摘普通的
+// 清单缺失；但若状态同时报告 listError 且所有协议端点为空，则该 provider 已经无法
+// 发请求，端点故障优先于 picks，交给两轮 stale guard 摘除 auto 组成员。
 function modelIdsOf(list) {
   const out = new Set();
   for (const m of list ?? []) {
@@ -359,6 +360,12 @@ function modelIdsOf(list) {
 
 const lowerSet = (set) => new Set([...(set ?? [])].map((id) => String(id).toLowerCase()));
 
+const PROVIDER_ENDPOINT_FIELDS = ["chat", "responses", "anthropic", "gemini", "decide"];
+
+function hasProviderEndpoint(provider) {
+  return PROVIDER_ENDPOINT_FIELDS.some((field) => typeof provider?.[field] === "string" && provider[field].trim());
+}
+
 async function loadServedModels(paths, { now = Date.now() } = {}) {
   const map = new Map();
   const statePath = paths?.stateCache ?? providersStatePath();
@@ -366,7 +373,8 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
   for (const p of doc?.providers?.providers ?? []) {
     if (!p?.id) continue;
     const models = modelIdsOf(p.models);
-    if (!models.size) continue;
+    const endpointUnavailable = Boolean(p.listError && !hasProviderEndpoint(p));
+    if (!models.size && !endpointUnavailable) continue;
     // on = magpie 此刻暴露（served）给 agent 的模型：状态里每个模型对象自带 on。
     // 补成员（add-sync）只用它，不用 Available 全表——没暴露的模型加了也会被网关跳过。
     const on = new Set();
@@ -380,6 +388,7 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
       ready: p.ready !== false,
       off: p.off === true,
       fetched: Date.parse(p.fetched ?? "") || 0,
+      endpointUnavailable,
       extra: new Set(),
       extraLower: new Set(),
     });
@@ -423,7 +432,8 @@ function memberModelOf(member) {
 }
 
 // 有 "(not served...)" 标注的成员（站点 off / 额度尽 / 模型未暴露）不在此列——
-// 那是临时状态，由权重 1 的探针逻辑处理；这里只找 magpie 仍当作 served 的成员。
+// 那是临时状态，由权重 1 的探针逻辑处理；端点全空且 listError 是另一种确定的
+// 本地不可路由状态，纳入 auto 组的两轮摘除，并在端点恢复后由 addMissing 补回。
 function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
   const out = [];
   for (const member of group?.members ?? []) {
@@ -432,15 +442,19 @@ function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
     const parsed = memberModelOf(member);
     if (!parsed) continue;
     const info = served?.get(parsed.pid);
-    if (!info || !info.ready || info.off || !info.models?.size) continue;
+    if (!info || !info.ready || info.off || (!info.models?.size && !info.endpointUnavailable)) continue;
     if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
+    if (info.endpointUnavailable) {
+      out.push({ member, pid: parsed.pid, model: parsed.model, reason: "endpoint" });
+      continue;
+    }
     const known = (id) => {
       const lower = String(id).toLowerCase();
       return info.models.has(id) || info.modelsLower?.has(lower)
         || info.extra?.has(id) || info.extraLower?.has(lower);
     };
     if (known(parsed.full) || known(parsed.model)) continue;
-    out.push({ member, pid: parsed.pid, model: parsed.model });
+    out.push({ member, pid: parsed.pid, model: parsed.model, reason: "model" });
   }
   return out;
 }
@@ -510,7 +524,7 @@ function missingServedMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) 
   const out = [];
   for (const [pid, info] of served ?? []) {
     if (havePids.has(pid)) continue;
-    if (!info || !info.ready || info.off || !info.on?.size) continue;
+    if (!info || !info.ready || info.off || !info.on?.size || info.endpointUnavailable) continue;
     if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
     for (const model of info.on) {
       if (sameModelId(model) === key) { out.push({ member: `${pid}/${model}`, pid, model }); break; }

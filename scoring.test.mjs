@@ -39,6 +39,23 @@ test('fresh consecutive failures degrade a new site before the normal sample flo
  assert.equal(by(r,'poor').weight,1);
  assert.equal(by(r,'poor').reason,'degraded:health');
 });
+test('early degraded failure needs the configured success streak before leaving probe weight',()=>{
+ const now=Date.now();
+ const make=(streak, results)=>({n:results.length,ok:results.filter(x=>x).length,calls:results.length,okCount:results.filter(x=>x).length,
+  failures:results.filter(x=>!x).length,successStreak:streak,lastFailureAt:now,
+  events:results.map((ok,index)=>({t:now-(results.length-index)*1000,ok}))});
+ const poor=good;
+ const r1=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',make(1,[false,false,false,true])],['rich/model',poor]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg:{...cfg,health:{...cfg.health,minSuccessRate:0}},now,
+ });
+ assert.equal(by(r1,'poor').state,'recovering');
+ assert.ok(by(r1,'poor').weight < 8);
+ const r3=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',make(3,[false,false,false,true,true,true])],['rich/model',poor]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg:{...cfg,health:{...cfg.health,minSuccessRate:0}},now,
+ });
+ assert.equal(by(r3,'poor').state,'healthy');
+ assert.ok(by(r3,'poor').weight>=8);
+});
 test('unavailable site remains weight one even with rich balance',()=>{
  const r=run({unavailable:['rich']});assert.equal(by(r,'rich').weight,1);
 });

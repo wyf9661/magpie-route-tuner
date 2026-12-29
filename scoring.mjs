@@ -191,7 +191,9 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     // old failures to age out; after an availability restore only post-restore
     // successes can prove it.
     const recovered = (sinceMs != null ? recoverySuccessStreak : successStreak) >= recoverySuccesses;
-    const degradedByRate = failing && !recovered;
+    const pendingRecoverySuccess = sinceMs == null && s.calls < health.minSamples && s.successStreak > 0 &&
+      s.events?.some((event) => event?.ok === false && Number.isFinite(event?.t) && now - event.t <= streakWindowMs);
+    const degradedByRate = (failing || pendingRecoverySuccess) && !recovered;
     const samples = s.samples ?? [];
     let ttftSamples = 0, slowTtftStreak = 0;
     for (const sample of samples) {

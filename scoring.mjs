@@ -117,7 +117,7 @@ export function attachRouteSignals(rows, traces, index = { ids: new Set(), alias
     if (first) result.initialMember = `${resolvePidLocal(first.id, index)}/${first.model ?? r.model}`;
     const affinityMode = trace.affinity?.mode ?? trace.group?.affinity;
     const why = trace.affinity?.why;
-    const keptWhy = why === "session" || why === "turn" || why === "cache" || why === "strict";
+    const keptWhy = why === "session" || why === "turn" || why === "cache" || why === "strict" || why === "member-turn";
     const sticky = trace.affinity === true
       || keptWhy
       || (trace.affinity?.kept === true && why !== "new-turn" && why !== "first" && why !== "off")

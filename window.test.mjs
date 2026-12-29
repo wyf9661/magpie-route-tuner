@@ -81,6 +81,19 @@ test('new-turn affinity is an independent initial choice, while kept turn/sessio
   assert.equal(shares.counts.get('a/m'), 3);
 });
 
+test('member-turn affinity is sticky evidence, not an independent initial choice', () => {
+  const rows = [1, 2].map(id => ({
+    t: new Date().toISOString(), provider: 'a', model: 'm', status: 200, route_id: id,
+  }));
+  const traces = [1, 2].map(id => ({
+    id, time: new Date().toISOString(), group: { ref: 'auto/m', affinity: 'turn' },
+    affinity: { mode: 'turn', turn: id, why: 'member-turn', kept: true, within: false },
+    tries: [{ id: 'a', model: 'm', status: 200, done: true }],
+  }));
+  const signals = attachRouteSignals(rows, traces, index, new Set(['auto/m']));
+  assert.deepEqual(signals.map(s => s.initialChoice), [false, false]);
+});
+
 test('feedback defaults are not lowered to force samples', () => {
   const cfg = core.withDefaults({});
   assert.equal(cfg.feedback.minSamples, 40);

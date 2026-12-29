@@ -182,6 +182,7 @@ function withDefaults(cfg) {
   merged.metrics.weights = Object.fromEntries(Object.entries({ ...DEFAULTS.metrics.weights, ...(cfg?.metrics?.weights ?? {}) })
     .map(([key, value]) => [key, clamp(finite(value, DEFAULTS.metrics.weights[key] ?? 0), 0, 1)]));
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
+  merged.health.failureStreak = Math.max(1, Math.floor(finite(merged.health.failureStreak, DEFAULTS.health.failureStreak)));
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };

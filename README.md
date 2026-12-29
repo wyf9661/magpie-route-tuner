@@ -109,7 +109,7 @@ correction = clamp((目标份额 / 实际份额)^strength, 0.8, 1.25)   # streng
 
 ## 健康判定与恢复
 
-`degraded` 需要 `calls >= health.minSamples`（默认 5），且满足下面任一条：
+`degraded` 通常需要 `calls >= health.minSamples`（默认 5）来判断成功率；但新站/恢复站的**新鲜连续失败**达到 `health.failureStreak`（默认 3）时会提前进入降级/探针退避。满足下面任一条：
 
 - 窗口内衰减成功率 `< health.minSuccessRate`（默认 0.75）；
 - 连续失败 `>= health.failureStreak`（默认 3），**且最后一次失败发生在 `health.streakWindowMinutes`（默认 60 分钟）以内**——一次出口抖动/节点故障不会把站点按住整个窗口；
@@ -277,7 +277,7 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
 
 - 日志窗口同时读取 `usage.jsonl` 和 routing 历史 `.jsonl` **及 gzip 轮转的 `.jsonl.gz`**；gz 支持跨 chunk 半行拼接收尾半行忽略，坏 gzip / 坏完整行 / 读取期间文件变化 / 超预算都抛错，本轮跳过打分、权重写入和临期置顶。
 - 预算同时覆盖压缩后字节与解压后字节（各 256MiB）、总保留行数（100000）和 routing 文件数（≤32）；单记录上限 4MiB。
-- routing trace 的 affinity 判定：只有真正 sticky 的 `turn`/`session`/`cache`/`strict`、`kept:true`（非 `new-turn`/`first`/`off`）才算粘；`why:"new-turn"` 和 `why:"first"` 是独立新选择，计入 feedback 样本。
+- routing trace 的 affinity 判定：只有真正 sticky 的 `turn`/`session`/`cache`/`strict`/`member-turn`、`kept:true`（非 `new-turn`/`first`/`off`）才算粘；`why:"new-turn"` 和 `why:"first"` 是独立新选择，计入 feedback 样本。
 - feedback 用日志窗口内最近 `feedback.samples`（默认 150）次真实独立选择；`minSamples` 保持默认 40，不降低阈值硬凑。窗口因 gz/坏锁/错误 sticky 样本不足时维持原权重，而不是用不完整样本拉偏。
 
 ## 组/别名管理（`manage`）

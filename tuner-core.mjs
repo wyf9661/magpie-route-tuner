@@ -66,6 +66,11 @@ const log = (...a) => console.log("[route-tuner]", ...a);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 const finite = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+const positiveInteger = (value, fallback) => {
+  const number = typeof value === "number" ? value
+    : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(number) && number > 0 ? Math.max(1, Math.floor(number)) : fallback;
+};
 const DEFAULTS = {
   enabled: false,
   intervalMinutes: 5,
@@ -182,7 +187,7 @@ function withDefaults(cfg) {
   merged.metrics.weights = Object.fromEntries(Object.entries({ ...DEFAULTS.metrics.weights, ...(cfg?.metrics?.weights ?? {}) })
     .map(([key, value]) => [key, clamp(finite(value, DEFAULTS.metrics.weights[key] ?? 0), 0, 1)]));
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
-  merged.health.failureStreak = Math.max(1, Math.floor(finite(merged.health.failureStreak, DEFAULTS.health.failureStreak)));
+  merged.health.failureStreak = positiveInteger(merged.health.failureStreak, DEFAULTS.health.failureStreak);
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };

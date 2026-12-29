@@ -140,10 +140,27 @@ const tailStreak = (events, since, ok = true) => {
   }
   return streak;
 };
+const recentFailureBurst = (events, now, windowMs, threshold) => {
+  if (!Array.isArray(events)) return false;
+  let streak = 0;
+  for (const event of events) {
+    const at = Number(event?.t);
+    if (event?.ok === false && Number.isFinite(at) && at <= now && now - at <= windowMs) {
+      if (++streak >= threshold) return true;
+    } else streak = 0;
+  }
+  return false;
+};
+const positiveInteger = (value, fallback) => {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(number) && number > 0 ? Math.max(1, Math.floor(number)) : fallback;
+};
 
 export function scoreGroup(group, {usage, balances, credits, rates, expiring, cfg, shares, now = Date.now(), recoverySince = null, availability = null}) {
   const minSamples = cfg.metrics?.minSamples ?? 5;
   const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,streakWindowMinutes:60,recoverySuccesses:3,slowTtftMs:60000,slowTtftMinSamples:5,slowTtftStreak:2,slowCancelMs:60000,...cfg.health};
+  const failureStreak = positiveInteger(health.failureStreak, 3);
   const slowTtftMs = Math.max(1, finiteHealth(health.slowTtftMs, 60000));
   const slowTtftMinSamples = Math.max(1, Math.floor(finiteHealth(health.slowTtftMinSamples, 5)));
   const slowTtftStreakNeeded = Math.max(1, Math.floor(finiteHealth(health.slowTtftStreak, 2)));
@@ -174,7 +191,7 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       ? (Number.isFinite(Number(s.recoverySuccessStreak)) ? Number(s.recoverySuccessStreak) : tailStreak(events, sinceMs, true))
       : successStreak;
     const recoveryFailing = sinceMs != null && events
-      && tailStreak(events, sinceMs, false) >= health.failureStreak;
+      && tailStreak(events, sinceMs, false) >= failureStreak;
     // A failure burst older than streakWindowMinutes is stale evidence: the
     // windowed success rate still covers an ongoing problem, but one bad
     // minute (an egress blip) must not hold a recovered site at probe weight
@@ -185,14 +202,14 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     // materially higher probe weight while they are already failing.
     const failingRate = (s.calls >= health.minSamples
       && s.ok/Math.max(s.n,1e-9) < health.minSuccessRate)
-      || (s.failures >= health.failureStreak && streakFresh);
+      || (s.failures >= failureStreak && streakFresh);
     const failing = sinceMs != null ? recoveryFailing : failingRate;
     // Consecutive successes prove the site is back without waiting for the
     // old failures to age out; after an availability restore only post-restore
     // successes can prove it.
     const recovered = (sinceMs != null ? recoverySuccessStreak : successStreak) >= recoverySuccesses;
     const pendingRecoverySuccess = sinceMs == null && s.calls < health.minSamples && s.successStreak > 0 &&
-      s.events?.some((event) => event?.ok === false && Number.isFinite(event?.t) && now - event.t <= streakWindowMs);
+      recentFailureBurst(events, now, streakWindowMs, failureStreak);
     const degradedByRate = (failing || pendingRecoverySuccess) && !recovered;
     const samples = s.samples ?? [];
     let ttftSamples = 0, slowTtftStreak = 0;
@@ -373,7 +390,7 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
         if (steps === 0 && r.lastFailureAt) {
           const baseMin=Math.max(0,Number(health.probeBackoffBaseMinutes ?? 5));
           const capMin=Math.max(baseMin,Number(health.probeBackoffCapMinutes ?? 60));
-          const over=Math.max(0,(r.failures??0)-Math.max(1,Number(health.failureStreak ?? 3)));
+          const over=Math.max(0,(r.failures??0)-failureStreak);
           r.probeBackoffMinutes=Math.min(capMin,baseMin*Math.pow(2,over));
           if (now-r.lastFailureAt < r.probeBackoffMinutes*60_000) r.weight=1;
         }

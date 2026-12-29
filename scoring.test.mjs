@@ -55,6 +55,24 @@ test('early degraded failure needs the configured success streak before leaving 
  });
  assert.equal(by(r3,'poor').state,'healthy');
  assert.ok(by(r3,'poor').weight>=8);
+ const loneFailure=make(1,[false,true]);
+ const isolated=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',loneFailure],['rich/model',poor]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],
+  cfg:{...cfg,warmupSuccesses:1,health:{...cfg.health,minSamples:8,minSuccessRate:0}},now,
+ });
+ assert.equal(by(isolated,'poor').state,'healthy');
+});
+test('invalid failure streak values use the safe default threshold',()=>{
+ const now=Date.now();
+ const oneFailure={n:1,ok:0,calls:1,okCount:0,failures:1,successStreak:0,lastFailureAt:now,events:[{t:now,ok:false}]};
+ for (const invalid of [null,'',false,0]) {
+  assert.equal(__test.withDefaults({health:{failureStreak:invalid}}).health.failureStreak,3);
+  const rows=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+   usage:new Map([['poor/model',oneFailure],['rich/model',good]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],
+   cfg:{...cfg,warmupSuccesses:1,health:{...cfg.health,failureStreak:invalid,minSamples:8,minSuccessRate:0}},now,
+  });
+  assert.notEqual(by(rows,'poor').state,'degraded',`invalid value ${String(invalid)} lowered failure threshold`);
+ }
 });
 test('unavailable site remains weight one even with rich balance',()=>{
  const r=run({unavailable:['rich']});assert.equal(by(r,'rich').weight,1);

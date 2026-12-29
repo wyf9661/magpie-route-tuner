@@ -180,8 +180,12 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     // minute (an egress blip) must not hold a recovered site at probe weight
     // for the whole window.
     const streakFresh = lastFailureAt === null || now - lastFailureAt <= streakWindowMs;
-    const failingRate = s.calls >= health.minSamples
-      && (s.ok/Math.max(s.n,1e-9) < health.minSuccessRate || (s.failures >= health.failureStreak && streakFresh));
+    // A fresh consecutive failure streak is actionable before the normal
+    // sample floor; waiting for minSamples leaves new/returning sites at a
+    // materially higher probe weight while they are already failing.
+    const failingRate = (s.calls >= health.minSamples
+      && s.ok/Math.max(s.n,1e-9) < health.minSuccessRate)
+      || (s.failures >= health.failureStreak && streakFresh);
     const failing = sinceMs != null ? recoveryFailing : failingRate;
     // Consecutive successes prove the site is back without waiting for the
     // old failures to age out; after an availability restore only post-restore

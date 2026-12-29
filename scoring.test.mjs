@@ -27,6 +27,18 @@ test('low balance never promotes an all-failed site',()=>{
 test('low balance never promotes a failing streak',()=>{
  const r=run({stats:{poor:{...good,ok:97,okCount:97,failures:3},rich:good},balance:{poor:.5,rich:100}});assert.equal(by(r,'poor').weight,4);assert.equal(by(r,'poor').degraded,true);
 });
+test('fresh consecutive failures degrade a new site before the normal sample floor',()=>{
+ const now=Date.now();
+ const failing={n:3,ok:0,calls:3,okCount:0,failures:3,successStreak:0,lastFailureAt:now,events:[
+  {t:now-2000,ok:false},{t:now-1000,ok:false},{t:now,ok:false},
+ ]};
+ const r=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',failing],['rich/model',good]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg:{...cfg,health:{...cfg.health,minSuccessRate:0}},now,
+ });
+ assert.equal(by(r,'poor').state,'degraded');
+ assert.equal(by(r,'poor').weight,1);
+ assert.equal(by(r,'poor').reason,'degraded:health');
+});
 test('unavailable site remains weight one even with rich balance',()=>{
  const r=run({unavailable:['rich']});assert.equal(by(r,'rich').weight,1);
 });

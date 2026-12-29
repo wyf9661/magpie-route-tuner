@@ -206,7 +206,7 @@ function expiringScript() {
 case "$1 $2" in
   'groups ') printf 'Exp  auto/exp  weight · stays turn a/m · b/m\\n' ;;
   'group auto/exp')
-    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n' ;;
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 b/m  B · weight 2\\n' ;;
   'group set') exit 1 ;;
   'provider a'|'provider b') printf 'Provider · 1x\\n' ;;
   'provider models')

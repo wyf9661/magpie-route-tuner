@@ -15,8 +15,8 @@ const by=(rows,p)=>rows.find(r=>r.pid===p);
 test('healthy rich site receives more weight than healthy poor site',()=>{
  const r=run();assert.ok(by(r,'rich').weight>by(r,'poor').weight);assert.equal(by(r,'rich').weight,24);
 });
-test('unobserved site receives minimum exploration rather than failed-site weight',()=>{
- const r=run();assert.equal(by(r,'new').weight,8);assert.equal(by(r,'new').resting,true);
+test('unobserved site receives probeWeight exploration rather than failed-site weight',()=>{
+ const r=run();assert.equal(by(r,'new').weight,2);assert.equal(by(r,'new').state,'probing');assert.equal(by(r,'new').resting,true);
 });
 test('low balance caps healthy site at minimum',()=>{
  const r=run({balance:{poor:.5,rich:100}});assert.equal(by(r,'poor').weight,8);assert.equal(by(r,'poor').lowBalance,true);
@@ -96,7 +96,7 @@ test('all unknown balances yield finite neutral financial factors',()=>{
  const r=run({balance:{}});for(const x of r){assert.equal(x.balFactor,1);assert.ok(Number.isFinite(x.weight));}
 });
 test('all empty members get equal bounded exploration',()=>{
- const r=run({stats:{poor:empty,rich:empty,new:empty},balance:{}});assert.deepEqual(r.map(x=>x.weight),[8,8,8]);
+ const r=run({stats:{poor:empty,rich:empty,new:empty},balance:{}});assert.deepEqual(r.map(x=>x.weight),[2,2,2]);
 });
 test('all failed members remain bounded failure weights',()=>{
  const r=run({stats:{poor:bad,rich:bad,new:bad},balance:{}});assert.deepEqual(r.map(x=>x.weight),[4,4,4]);
@@ -287,27 +287,23 @@ test('loadServedModels marks a fresh plugin list failure with no endpoint',async
  } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
-test('staleMembers finds a picked model with a fresh endpointless list failure',()=>{
- const now=Date.now();
- const served=new Map([['broken-plugin',{
-  models:new Set(['gpt-test']),modelsLower:new Set(['gpt-test']),on:new Set(['gpt-test']),
-  ready:true,off:false,fetched:now,extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),
-  endpointUnavailable:true,
- }]]);
- const out=__test.staleMembers({members:['broken-plugin/gpt-test'],unavailable:new Set()},served,now);
- assert.deepEqual(out.map(x=>x.member),['broken-plugin/gpt-test']);
- assert.equal(out[0].reason,'endpoint');
+test('staleMembers never prunes endpointless or picked models on unverified catalogs', () => {
+  const now = Date.now();
+  const served=new Map([['broken-plugin',{
+   models:new Set(['gpt-test']),modelsLower:new Set(['gpt-test']),on:new Set(['gpt-test']),
+   ready:true,off:false,fetched:now,extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),
+   endpointUnavailable:true,listError:true,
+  }]]);
+  assert.deepEqual(__test.staleMembers({members:['broken-plugin/gpt-test'],unavailable:new Set()},served,now),[]);
 });
 
-test('staleMembers finds a member from an empty endpointless plugin list',()=>{
- const now=Date.now();
- const served=new Map([['empty-broken-plugin',{
-  models:new Set(),modelsLower:new Set(),on:new Set(),ready:true,off:false,fetched:now,
-  extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),endpointUnavailable:true,
- }]]);
- const out=__test.staleMembers({members:['empty-broken-plugin/gpt-test'],unavailable:new Set()},served,now);
- assert.deepEqual(out.map(x=>x.member),['empty-broken-plugin/gpt-test']);
- assert.equal(out[0].reason,'endpoint');
+test('staleMembers never prunes a member from an empty endpointless plugin list',()=>{
+  const now=Date.now();
+  const served=new Map([['empty-broken-plugin',{
+   models:new Set(),modelsLower:new Set(),on:new Set(),ready:true,off:false,fetched:now,
+   extra:new Set(['gpt-test']),extraLower:new Set(['gpt-test']),endpointUnavailable:true,listError:true,
+  }]]);
+  assert.deepEqual(__test.staleMembers({members:['empty-broken-plugin/gpt-test'],unavailable:new Set()},served,now),[]);
 });
 
 test('missingServedMembers does not re-add an endpointless plugin provider',()=>{
@@ -540,4 +536,61 @@ test('degraded site inside probe backoff drops to weight one, then probes again'
  const recovering={...recent,successStreak:1};
  const r3=run({stats:{poor:recovering,rich:good}});
  assert.ok(by(r3,'poor').weight>1);
+});
+
+test('probeWeight defaults to 2 and is configured as an integer within 1..minWeight',()=>{
+ const d=__test.withDefaults({});
+ assert.equal(d.probeWeight,2);
+ assert.equal(__test.withDefaults({probeWeight:1,minWeight:8}).probeWeight,1);
+ assert.equal(__test.withDefaults({probeWeight:7,minWeight:8}).probeWeight,7);
+ assert.equal(__test.withDefaults({probeWeight:99,minWeight:8}).probeWeight,8);
+ assert.equal(__test.withDefaults({probeWeight:0,minWeight:8}).probeWeight,1);
+ assert.equal(__test.withDefaults({probeWeight:3.6,minWeight:8}).probeWeight,4);
+ assert.equal(__test.withDefaults({probeWeight:2,minWeight:4}).probeWeight,2);
+});
+
+test('new members probe at 2 then ramp 2 -> 4 -> 6 -> healthy 8',()=>{
+ const mk=(k)=>({n:k,ok:k,calls:k,okCount:k,samples:[],failures:0});
+ const one=run({stats:{poor:mk(1),rich:good},balance:{}});
+ const two=run({stats:{poor:mk(2),rich:good},balance:{}});
+ const three=run({stats:{poor:mk(3),rich:good},balance:{}});
+ assert.equal(by(one,'poor').weight,4);
+ assert.equal(by(one,'poor').state,'probing');
+ assert.equal(by(two,'poor').weight,6);
+ assert.equal(by(two,'poor').state,'probing');
+ assert.equal(by(three,'poor').state,'healthy');
+ assert.ok(by(three,'poor').weight>=8,`weight ${by(three,'poor').weight}`);
+ const zero=run({stats:{poor:empty,rich:good},balance:{}});
+ assert.equal(by(zero,'poor').weight,2);
+ assert.equal(by(zero,'poor').state,'probing');
+});
+
+test('degraded members keep restingWeight 4 separate from unknown probe weight 2',()=>{
+ const degraded={...good,ok:90,okCount:90,failures:5,successStreak:0,lastFailureAt:Date.now()-30*60_000};
+ const r=run({stats:{poor:degraded,rich:good},balance:{}});
+ assert.equal(by(r,'poor').state,'degraded');
+ assert.equal(by(r,'poor').weight,4);
+ assert.notEqual(by(r,'poor').weight,2);
+});
+
+test('availability recovery requires three post-recovery successes and ignores old history',()=>{
+ const now=Date.now();
+ const events=[{t:now-90000,ok:true},{t:now-80000,ok:true},{t:now-70000,ok:true}];
+ const base={...good,calls:3,okCount:3,events,samples:[]};
+ const score=(st,since)=>scoreGroup({members:['poor/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',st]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],
+  cfg:{...cfg,probeWeight:2},now,
+  recoverySince:new Map([['poor/model',{since,kind:'recovered'}]]),
+ });
+ const r0=by(score({...base,successStreak:3},now-1000),'poor');
+ assert.equal(r0.state,'recovering');
+ assert.equal(r0.weight,2);
+ assert.equal(r0.recoverySuccessStreak,0);
+ const one=score({...base,successStreak:4,events:[...events,{t:now-500,ok:true}]},now-1000);
+ assert.equal(by(one,'poor').weight,4);
+ const two=score({...base,successStreak:5,events:[...events,{t:now-500,ok:true},{t:now-400,ok:true}]},now-1000);
+ assert.equal(by(two,'poor').weight,6);
+ const three=score({...base,successStreak:6,events:[...events,{t:now-500,ok:true},{t:now-400,ok:true},{t:now-300,ok:true}]},now-1000);
+ assert.equal(by(three,'poor').state,'healthy');
+ assert.ok(by(three,'poor').weight>=8,`weight ${by(three,'poor').weight}`);
 });

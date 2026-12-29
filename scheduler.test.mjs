@@ -40,8 +40,8 @@ case "$1 $2" in
       auto/slow) : > slow-written ;;
     esac ;;
   'group auto/exp'|'group auto/cold'|'group auto/4')
-    printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
-  'group auto/rate') printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
+    printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 2\n       2 b/m  B · weight 2\n' ;;
+  'group auto/rate') printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 2\n       2 b/m  B · weight 2\n' ;;
   'group auto/slowpending')
     sleep 0.3
     printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
@@ -57,13 +57,13 @@ case "$1 $2" in
     fi ;;
   'group auto/conflict')
     if test -f reverted || test -f conflicted; then
-      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n'
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 b/m  B · weight 2\\n'
     else
       printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 1\\n       2 b/m  B · weight 1\\n'
     fi ;;
   'group auto/mixed')
     if test -f mixed; then
-      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B · weight 8\\n'
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A\\n       2 b/m  B · weight 2\\n'
     else
       printf 'routing smart\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n'
     fi ;;
@@ -94,10 +94,10 @@ case "$1 $2" in
   'group auto/extra') printf 'routing weight\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n       3 c/m  C\\n' ;;
   'group auto/manual') printf 'routing manual\\nstays auto\\nmodels 1 a/m  A\\n       2 b/m  B\\n' ;;
   'group auto/stable-'*)
-    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n' ;;
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 b/m  B · weight 2\\n' ;;
   'group auto/good')
     if test -f weighted; then
-      printf 'routing weight\\nstays turn\\nmodels 1 c/m  C · weight 8\\n       2 d/m  D · weight 8\\n'
+      printf 'routing weight\\nstays turn\\nmodels 1 c/m  C · weight 2\\n       2 d/m  D · weight 2\\n'
     else
       printf 'routing smart\\nstays auto\\nmodels 1 c/m  C\\n       2 d/m  D\\n'
     fi ;;
@@ -145,8 +145,8 @@ test('an applied/live conflict blocks one round, adopts live baseline, and re-ev
   const second = await runOnce(paths, state);
   assert.deepEqual(second.failures, []);
   assert.equal(second.tuned, 1);
-  assert.match(await calls(), /group set auto\/conflict routing=weight stays=turn weight=a\/m=8,b\/m=8/);
-  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.match(await calls(), /group set auto\/conflict routing=weight stays=turn weight=a\/m=2,b\/m=2/);
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 2, 'b/m': 2 });
   await writeFile(join(dir, 'reverted'), '');
   const third = await runOnce(paths, state);
   assert.deepEqual(third.failures, []);
@@ -162,7 +162,7 @@ test('a stale applied after an unrecorded write is adopted without rewriting', a
   assert.deepEqual(report.failures, []);
   assert.equal(report.unchanged, 1);
   assert.doesNotMatch(await calls(), /group set auto\/conflict/);
-  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 8, 'b/m': 8 });
+  assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 2, 'b/m': 2 });
 });
 
 test('hard priority orders the live full member list and reads back', async t => {
@@ -195,7 +195,7 @@ test('skipProviders excludes only skipped members, not mixed groups', async t =>
   const report = await runOnce(paths, {});
   assert.equal(report.tuned, 1);
   assert.equal(report.skipReasons.excludedProvider, 0);
-  assert.match(await calls(), /group set auto\/mixed routing=weight stays=turn weight=b\/m=8/);
+  assert.match(await calls(), /group set auto\/mixed routing=weight stays=turn weight=b\/m=2/);
   assert.doesNotMatch(await calls(), /weight=a\/m/);
 });
 
@@ -222,7 +222,7 @@ test('steady census preserves 43 unchanged groups without any group write', asyn
   const other = Array.from({ length: 46 }, (_, i) => `Manual  group/hand-${i}  manual a/m · b/m${i >= 13 ? ' · c/m' : ''}`);
   const { paths, calls } = await fixture(t, [...summaries, ...other]);
   const state = { rates: Object.fromEntries(['a','b','c','d'].map(p => [p, { rate: 1, at: new Date().toISOString() }])),
-    applied: Object.fromEntries(stable.map(id => [id, { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } }])) };
+    applied: Object.fromEntries(stable.map(id => [id, { routing: 'weight', stays: 'turn', weights: { 'a/m': 2, 'b/m': 2 } }])) };
   assert.equal([...summaries, ...other].reduce((sum, line) => sum + (line.match(/ [a-d]\/m/g)?.length ?? 0), 0), 211);
   const report = await runOnce(paths, state);
   assert.equal(report.groups, 89);
@@ -511,7 +511,7 @@ test('recent failures preempt cold groups without starving the background rotati
   }) + '\n');
   const checkedAt = Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, now - 60_000]));
   const state = {
-    applied: Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, { routing: 'weight', stays: 'turn', weights: { 'a/m': 8, 'b/m': 8 } }])),
+    applied: Object.fromEntries(groups.map((_, i) => [`auto/stable-${i}`, { routing: 'weight', stays: 'turn', weights: { 'a/m': 2, 'b/m': 2 } }])),
     groupSchedule: { checkedAt },
   };
   await runOnce(paths, state);

@@ -20,7 +20,7 @@ async function fixture(t, script, cfg = {}) {
   await mkdir(paths.base, { recursive: true });
   await mkdir(paths.routing, { recursive: true });
   await writeFile(paths.config, JSON.stringify({
-    enabled: true, pruneStale: false, addMissing: false,
+    enabled: true, pruneStale: false, addMissing: false, stays: 'turn',
     contexts: { writeBack: false }, ...cfg,
   }));
   await writeFile(paths.providers, JSON.stringify({ providers: [] }));
@@ -206,7 +206,7 @@ function expiringScript() {
 case "$1 $2" in
   'groups ') printf 'Exp  auto/exp  weight · stays turn a/m · b/m\\n' ;;
   'group auto/exp')
-    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 b/m  B · weight 8\\n' ;;
+    printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 b/m  B · weight 2\\n' ;;
   'group set') exit 1 ;;
   'provider a'|'provider b') printf 'Provider · 1x\\n' ;;
   'provider models')

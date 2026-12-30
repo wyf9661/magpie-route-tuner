@@ -291,9 +291,17 @@ test('reconcileTempQuotaPause: 耗尽 → provider models none（保持启用）
     assert.ok(JSON.parse(await readFile(paths.state, 'utf8')).tempQuotaPaused.igrok, '暂停后应立即落盘 state.json');
     let cs = await readCalls(calls);
     assert.deepEqual(cs[0], ['provider', 'models', 'igrok', 'none']);
-    // 恢复：临时额度回来
+    // Recovery must not be deferred just to preserve headroom for group writes.
     await writeFile(paths.quotas, JSON.stringify(quota('$12.0835')));
-    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log);
+    const reserves = [];
+    const recoveryBudget = {
+      canSpendMs: (_ms, _count, reserveMs) => {
+        reserves.push(reserveMs);
+        return reserveMs === 0;
+      },
+    };
+    const r2 = await reconcileTempQuotaPause(paths, withDefaults(null), st, [], log, undefined, recoveryBudget);
+    assert.deepEqual(reserves, [0], '恢复只需要自己的命令预算，不应让组写预留饿死它');
     assert.deepEqual(r2.resumed, ['igrok']);
     assert.equal(st.tempQuotaPaused.igrok, undefined);
     const end = JSON.parse(await readFile(paths.providers, 'utf8')).providers[0];

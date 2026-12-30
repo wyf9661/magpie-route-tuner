@@ -66,6 +66,11 @@ const log = (...a) => console.log("[route-tuner]", ...a);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 const finite = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
+const positiveInteger = (value, fallback) => {
+  const number = typeof value === "number" ? value
+    : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(number) && number > 0 ? Math.max(1, Math.floor(number)) : fallback;
+};
 const DEFAULTS = {
   enabled: false,
   intervalMinutes: 5,
@@ -74,6 +79,7 @@ const DEFAULTS = {
   balanceMode: "rank",
   minWeight: 8,
   maxRatio: 3,
+  probeWeight: 2,
   restingWeight: 4,
   priorSamples: 4,
   balanceScale: 0.35,
@@ -85,16 +91,20 @@ const DEFAULTS = {
   warmupSuccesses: 3,
   warmupMaxRatio: 2,
   feedback: { enabled: true, samples: 150, strength: 0.3, minSamples: 40 },
-  stays: "turn",
+  // Keep new/recovered members from being starved by a mature high-weight peer.
+  // This only caps excess healthy weight; it never raises a probe above probeWeight
+  // or lowers the normal healthy floor below minWeight.
+  exploration: { enabled: true, minShare: 0.1, minChoices: 3 },
+  stays: "auto",
   staysGroups: {},
   gamma: 0.6,
   hysteresis: 2,
   exponents: { quality: 1.0, balance: 1.0, price: 1.0 },
   metrics: { minSamples: 5, weights: { ttft: 0.35, firstText: 0.15, duration: 0.2, endToEnd: 0.15, speed: 0.15 } },
-  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3, probeBackoffBaseMinutes: 5, probeBackoffCapMinutes: 60 },
+  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 2, streakWindowMinutes: 60, recoverySuccesses: 3, probeBackoffBaseMinutes: 5, probeBackoffCapMinutes: 60, slowTtftMs: 60000, slowTtftMinSamples: 5, slowTtftStreak: 2, slowCancelMs: 60000 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
-  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },
+  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, priorityShare: 0.2, stopRouting: true, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { ...contextPolicy(), writeBack: true, forgetDays: 60 },
@@ -181,10 +191,16 @@ function withDefaults(cfg) {
   merged.metrics.weights = Object.fromEntries(Object.entries({ ...DEFAULTS.metrics.weights, ...(cfg?.metrics?.weights ?? {}) })
     .map(([key, value]) => [key, clamp(finite(value, DEFAULTS.metrics.weights[key] ?? 0), 0, 1)]));
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
+  merged.health.failureStreak = positiveInteger(merged.health.failureStreak, DEFAULTS.health.failureStreak);
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
+  merged.expiring.priorityShare = clamp(finite(merged.expiring.priorityShare, DEFAULTS.expiring.priorityShare), 0, 0.5);
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
+  merged.exploration = { ...DEFAULTS.exploration, ...(cfg?.exploration ?? {}) };
+  merged.exploration.enabled = cfg?.exploration?.enabled !== false;
+  merged.exploration.minShare = clamp(finite(merged.exploration.minShare, DEFAULTS.exploration.minShare), 0, 0.5);
+  merged.exploration.minChoices = positiveInteger(merged.exploration.minChoices, DEFAULTS.exploration.minChoices);
   merged.scheduler = { ...DEFAULTS.scheduler, ...(cfg?.scheduler ?? {}) };
   for (const key of Object.keys(DEFAULTS.scheduler)) {
     const fallback = DEFAULTS.scheduler[key];
@@ -203,6 +219,9 @@ function withDefaults(cfg) {
   merged.creditFloor = Math.max(0, finite(merged.creditFloor, DEFAULTS.creditFloor));
   merged.minWeight = clamp(Number.isFinite(Number(merged.minWeight)) ? Number(merged.minWeight) : DEFAULTS.minWeight, 1, 1000);
   merged.maxRatio = clamp(Number.isFinite(Number(merged.maxRatio)) ? Number(merged.maxRatio) : DEFAULTS.maxRatio, 1, 20);
+  const minWeightInt = Math.max(1, Math.floor(merged.minWeight));
+  merged.probeWeight = clamp(Math.round(finite(merged.probeWeight, DEFAULTS.probeWeight)), 1, minWeightInt);
+  merged.restingWeight = clamp(Math.round(finite(merged.restingWeight, DEFAULTS.restingWeight)), 1, minWeightInt);
   merged.gamma = clamp(finite(merged.gamma, DEFAULTS.gamma), 0.1, 1);
   merged.secondaryMax = clamp(Number.isFinite(Number(merged.secondaryMax)) ? Number(merged.secondaryMax) : 1.25, 1, 1.25);
   return merged;
@@ -297,7 +316,7 @@ function groupTraceActivity(routeRows, now, cfg) {
   return out;
 }
 
-function orderGroupCandidates(candidates, { activity, expiringProviders, state, now, cfg }) {
+function orderGroupCandidates(candidates, { activity, expiringProviders, state, now, cfg, availabilityChanged = null, availabilityPending = null }) {
   const s = cfg?.scheduler ?? {};
   const activeMs = Math.max(1, finite(s.activityMinutes, 30)) * 60_000;
   const failureMs = Math.max(1, finite(s.failureMinutes, 30)) * 60_000;
@@ -320,7 +339,8 @@ function orderGroupCandidates(candidates, { activity, expiringProviders, state, 
     const expiring = Array.isArray(expiringProviders)
       ? g.members.some(m => expiringProviders.includes(m.split("/")[0]))
       : [...expiringProviders].some(pid => g.members.some(m => m.split("/")[0] === pid));
-    const tier = failure || followUp || expiring ? 0 : active ? 1 : 2;
+    const availability = Boolean(availabilityChanged?.has?.(g.cliId) || availabilityPending?.has?.(g.cliId));
+    const tier = failure || followUp || expiring || availability ? 0 : active ? 1 : 2;
     return { g, index, tier, at: checkedAt(g.cliId) };
   });
   rows.sort((a, b) => a.tier - b.tier || a.at - b.at || a.index - b.index);
@@ -496,8 +516,8 @@ function shrinkGuard(prevWeights, members, watch) {
 // （~/.cache/magpie/providers-state.json，providers[].models，带 ready/off/fetched，
 // 按每个 provider 自己的 fetched 新鲜度判）。config/plugin-providers.json 与
 // providers.json 的 picks 只用作「保守否决」：那两处还有这个模型时，不摘普通的
-// 清单缺失；但若状态同时报告 listError 且所有协议端点为空，则该 provider 已经无法
-// 发请求，端点故障优先于 picks，交给两轮 stale guard 摘除 auto 组成员。
+// 清单缺失；listError/endpointless 的目录不可信，也不摘，交给可用性状态保留并
+// 在恢复后重新探针。
 function modelIdsOf(list) {
   const out = new Set();
   for (const m of list ?? []) {
@@ -538,6 +558,7 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
       off: p.off === true,
       fetched: Date.parse(p.fetched ?? "") || 0,
       endpointUnavailable,
+      listError: Boolean(p.listError),
       extra: new Set(),
       extraLower: new Set(),
     });
@@ -581,8 +602,10 @@ function memberModelOf(member) {
 }
 
 // 有 "(not served...)" 标注的成员（站点 off / 额度尽 / 模型未暴露）不在此列——
-// 那是临时状态，由权重 1 的探针逻辑处理；端点全空且 listError 是另一种确定的
-// 本地不可路由状态，纳入 auto 组的两轮摘除，并在端点恢复后由 addMissing 补回。
+// 那是临时状态，由权重 1 的探针逻辑处理；端点全空、listError 等本地不可用也
+// 不是「上游已下线」，保留成员，等目录恢复后重新进入探针期，避免不可逆摘除后
+// 无法自动入组。只有清单新鲜、ready、未 off、无 listError 的明确缺失才进入两轮
+// 摘除确认。
 function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
   const out = [];
   for (const member of group?.members ?? []) {
@@ -591,12 +614,9 @@ function staleMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) {
     const parsed = memberModelOf(member);
     if (!parsed) continue;
     const info = served?.get(parsed.pid);
-    if (!info || !info.ready || info.off || (!info.models?.size && !info.endpointUnavailable)) continue;
+    if (!info || !info.ready || info.off || info.endpointUnavailable || info.listError) continue;
+    if (!info.models?.size) continue;
     if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
-    if (info.endpointUnavailable) {
-      out.push({ member, pid: parsed.pid, model: parsed.model, reason: "endpoint" });
-      continue;
-    }
     const known = (id) => {
       const lower = String(id).toLowerCase();
       return info.models.has(id) || info.modelsLower?.has(lower)
@@ -673,7 +693,7 @@ function missingServedMembers(group, served, now, listMaxAgeMs = 24 * 3600_000) 
   const out = [];
   for (const [pid, info] of served ?? []) {
     if (havePids.has(pid)) continue;
-    if (!info || !info.ready || info.off || !info.on?.size || info.endpointUnavailable) continue;
+    if (!info || !info.ready || info.off || !info.on?.size || info.endpointUnavailable || info.listError) continue;
     if (!info.fetched || now - info.fetched > listMaxAgeMs) continue;
     for (const model of info.on) {
       if (sameModelId(model) === key) { out.push({ member: `${pid}/${model}`, pid, model }); break; }
@@ -731,56 +751,286 @@ function readUsageRows(text, windowHours) {
   return rows;
 }
 
+// Refusals scoped to a session, model window, quota reset, rate window,
+// request shape/protocol or content policy are not whole-site reliability
+// observations. Unknown 4xx and model-level attribution remain observations.
+const NON_SITE_REFUSAL_KINDS = new Set(['session', 'context', 'quota', 'rate', 'concurrency', 'shape', 'protocol', 'policy']);
+const REFUSAL_STATUSES = new Set([400, 403, 413, 422, 429]);
+const positiveNumber = (x) => typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : null;
+const netProvesSent = (net) => {
+  if (!net || typeof net !== 'object') return false;
+  const send = Number(net.send), wait = Number(net.wait);
+  return (Number.isFinite(send) && send > 0) || (Number.isFinite(wait) && wait > 0);
+};
+const weakSlowCancelRow = (r, slowCancelMs) => {
+  if (!r || Number(r.status) !== 499) return false;
+  if (r.traceTryMatched === false) return false;
+  const confirmed = r.attempt_sent === true || r.attempt_slow_canceled === true
+    || r.slowCanceled === true || netProvesSent(r.attempt_net);
+  if (!confirmed) return false;
+  // A cancel after content started is a normal user stop, not slow-start evidence.
+  if (positiveNumber(r.attempt_ttft_ms) || positiveNumber(r.attempt_first_text_ms)
+    || positiveNumber(r.ttft_ms) || positiveNumber(r.first_text_ms)) return false;
+  const wait = positiveNumber(r.attempt_ms ?? r.ms);
+  return wait !== null && wait >= slowCancelMs;
+};
+const weakSlowCancelTry = (t, slowCancelMs) => {
+  if (!t || Number(t.status) !== 499) return false;
+  const confirmed = t.sent === true || t.slowCanceled === true || netProvesSent(t.net);
+  if (!confirmed) return false;
+  if (positiveNumber(t.ttft) || positiveNumber(t.firstText)) return false;
+  const wait = positiveNumber(t.ms ?? t.millis);
+  return wait !== null && wait >= slowCancelMs;
+};
+
 // 时间衰减：越近的调用越算数（半衰期默认 24h）。
-// n/ok 是衰减后的权重和，calls/okCount 是整数计数（判"零成功"用）。
-function usageStats(rows, index, halfLifeHours, now = Date.now()) {
+// n/ok 是衰减后的权重和，calls/okCount 是独立请求观测的整数计数。
+// 同一 route_id 的同一候选尝试合并为一个可靠性观测：多次 5xx 只算一次
+// 连续失败，随后同候选 200 算一次成功，但 attempts/retryMs 保留重试成本。
+function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) {
   const decayHours = normalizedHalfLife(halfLifeHours);
+  const slowCancelMs = Math.max(1, finite(options.slowCancelMs, 60000));
   const stats = new Map();
-  const positive = (x) => typeof x === "number" && Number.isFinite(x) && x > 0 ? x : null;
-  for (const r of [...rows].sort((a, b) => Date.parse(a.t) - Date.parse(b.t))) {
-    // Caller cancellation and gateway side jobs are not site reliability observations.
-    if (!r.provider || r.kind || Number(r.status) === 499 || !Number.isFinite(Number(r.status))) continue;
-    const status = Number(r.status);
-    if ([400, 403, 413, 422, 429].includes(status)
-      && classifyRefusal(r.err ?? r.error ?? r.message, status) !== "unknown") continue;
-    const pid = resolvePid(r.observedProvider ?? r.provider, index);
-    const model = r.served ?? r.model;
-    if (!model || String(model).startsWith("group/")) continue;
-    const key = String(model).startsWith(`${pid}/`) ? String(model) : `${pid}/${model}`;
+  const ensure = (key) => {
     let s = stats.get(key);
-    if (!s) { s = { n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [], failures: 0, successStreak: 0, lastFailureAt: 0 }; stats.set(key, s); }
-    const at = Date.parse(r.t);
-    const ageH = Number.isFinite(at) ? Math.max(0, (now - at) / 3600000) : 0;
+    if (!s) {
+      s = {
+        n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [],
+        failures: 0, successStreak: 0, lastFailureAt: 0, events: [],
+        // Reliability uses every real upstream observation. Promotion/probing
+        // uses only independent initial choices, so a sticky tool loop or a
+        // failover success cannot warm a new member by itself.
+        independentCalls: 0, independentOkCount: 0, independentFailures: 0,
+        independentSuccessStreak: 0, independentEvents: [],
+        attempts: 0, failedAttempts: 0, retryMs: 0,
+        slowCanceled: 0, lastFailureKind: null,
+      };
+      stats.set(key, s);
+    }
+    return s;
+  };
+  const keyOf = (pid, rawModel) => {
+    if (!pid || !rawModel) return null;
+    const model = String(rawModel);
+    if (!model || model.startsWith('group/')) return null;
+    return model.startsWith(`${pid}/`) ? model : `${pid}/${model}`;
+  };
+  const classifyRow = (r, status) => REFUSAL_STATUSES.has(status)
+    ? classifyRefusal(r?.err ?? r?.error ?? r?.message, status) : 'unknown';
+  const classifyTry = (t, status) => REFUSAL_STATUSES.has(status)
+    ? classifyRefusal(t?.error ?? t?.fail, status) : 'unknown';
+  const ignored = (kind) => NON_SITE_REFUSAL_KINDS.has(kind);
+
+  const routeBuckets = new Map();
+  const direct = [];
+  let seq = 0;
+  for (const r of rows ?? []) {
+    if (!r || typeof r !== 'object' || r.kind || !r.provider) continue;
+    const status = Number(r.status);
+    if (!Number.isFinite(status)) continue;
+    const pid = resolvePid(r.observedProvider ?? r.provider, index);
+    const key = keyOf(pid, r.served ?? r.model);
+    if (!key) continue;
+    const atRaw = Date.parse(r.t);
+    const entry = { r, key, status, at: Number.isFinite(atRaw) ? atRaw : now, seq: seq++ };
+    const rid = r.route_id;
+    if (rid !== undefined && rid !== null && String(rid) !== '') {
+      let bucket = routeBuckets.get(String(rid));
+      if (!bucket) { bucket = { rows: [], traceTries: null, seq: seq++ }; routeBuckets.set(String(rid), bucket); }
+      bucket.rows.push(entry);
+      if (!Array.isArray(bucket.traceTries) && Array.isArray(r.traceTries)) bucket.traceTries = r.traceTries;
+    } else direct.push(entry);
+  }
+
+  const observations = [];
+  const weakEvents = [];
+  let obsSeq = 0;
+  const pushObs = (o) => observations.push({ ...o, seq: obsSeq++ });
+
+  for (const bucket of routeBuckets.values()) {
+    const candidates = new Map();
+    const candidate = (key) => {
+      let c = candidates.get(key);
+      if (!c) {
+        c = { key, success: null, fail: false, failAt: 0, at: 0, lastFailureKind: null,
+          usageAttempts: 0, usageFailed: 0, usageRetryMs: 0,
+          traceAttempts: 0, traceFailed: 0, traceRetryMs: 0, weakSlow: false,
+          independent: false };
+        candidates.set(key, c);
+      }
+      return c;
+    };
+    const hasTrace = Array.isArray(bucket.traceTries) && bucket.traceTries.length > 0;
+    const hasChoiceFlags = bucket.rows.some(({ r }) => Object.hasOwn(r, 'initialChoice'));
+    const firstTrace = hasTrace ? bucket.traceTries.find(t => t && typeof t === 'object' && t.id) : null;
+    const firstKey = firstTrace
+      ? keyOf(resolvePid(firstTrace.id, index), firstTrace.model ?? bucket.rows[0]?.r?.served ?? bucket.rows[0]?.r?.model)
+      : null;
+    for (const entry of bucket.rows) {
+      const { r, key, status, at } = entry;
+      if (status === 499) {
+        if (weakSlowCancelRow(r, slowCancelMs)) candidate(key).weakSlow = true;
+        continue;
+      }
+      const kind = classifyRow(r, status);
+      if (ignored(kind)) continue;
+      const c = candidate(key);
+      if (!hasTrace && hasChoiceFlags && r.initialChoice === true) c.independent = true;
+      c.at = Math.max(c.at, at);
+      c.usageAttempts++;
+      if (status === 200 && !r.handed_on) {
+        if (!c.success || at >= c.success.at) c.success = { at, row: r };
+      } else {
+        c.fail = true;
+        c.failAt = Math.max(c.failAt, at);
+        c.usageFailed++;
+        c.usageRetryMs += positiveNumber(r.attempt_ms ?? r.ms) ?? 0;
+        if (kind && kind !== 'unknown') c.lastFailureKind = kind;
+      }
+    }
+    if (Array.isArray(bucket.traceTries)) {
+      for (const t of bucket.traceTries) {
+        if (!t || typeof t !== 'object') continue;
+        const status = Number(t.status);
+        if (!Number.isFinite(status)) continue;
+        const pid = resolvePid(t.id, index);
+        const key = keyOf(pid, t.model ?? bucket.rows[0]?.r?.served ?? bucket.rows[0]?.r?.model);
+        if (!key) continue;
+        const startAt = Date.parse(t.start ?? '');
+        const at = Number.isFinite(startAt) ? startAt : (bucket.rows[0]?.at ?? now);
+        const ms = positiveNumber(t.ms ?? t.millis) ?? 0;
+        if (status === 499) {
+          if (weakSlowCancelTry(t, slowCancelMs)) candidate(key).weakSlow = true;
+          continue;
+        }
+        const kind = classifyTry(t, status);
+        if (ignored(kind)) continue;
+        const err = String(t.error ?? t.fail ?? '');
+        if (/no endpoint configured/i.test(err)) continue; // local config failure, not site reliability
+        const c = candidate(key);
+        c.at = Math.max(c.at, at);
+        c.traceAttempts++;
+        if (status === 200 && t.done !== false) {
+          if (!c.success) c.success = { at, try: t };
+        } else {
+          c.fail = true;
+          c.failAt = Math.max(c.failAt, at);
+          c.traceFailed++;
+          c.traceRetryMs += ms;
+          if (kind && kind !== 'unknown') c.lastFailureKind = kind;
+        }
+      }
+    }
+    const routeIndependent = hasChoiceFlags
+      ? bucket.rows.some(({ r }) => r.initialChoice === true)
+      : !hasTrace && candidates.size === 1;
+    if (routeIndependent && firstKey) {
+      const initial = candidates.get(firstKey);
+      if (initial) initial.independent = true;
+    } else if (routeIndependent && !hasChoiceFlags && candidates.size === 1) {
+      candidates.values().next().value.independent = true;
+    }
+    for (const c of candidates.values()) {
+      if (c.weakSlow) weakEvents.push(c.key);
+      const attempts = (hasTrace && c.traceAttempts > 0 ? c.traceAttempts : c.usageAttempts) || 1;
+      const failedAttempts = hasTrace && c.traceAttempts > 0 ? c.traceFailed : c.usageFailed;
+      const retryMs = hasTrace && c.traceAttempts > 0 ? c.traceRetryMs : c.usageRetryMs;
+      if (c.success) {
+        pushObs({
+          key: c.key, ok: true, at: c.success.at, attempts, failedAttempts, retryMs,
+          row: c.success.row ?? null, try: c.success.try ?? null,
+          traceAttempts: hasTrace ? bucket.traceTries.length : undefined,
+          independent: c.independent,
+          lastFailureKind: c.lastFailureKind,
+        });
+      } else if (c.fail) {
+        pushObs({
+          key: c.key, ok: false, at: c.failAt, attempts, failedAttempts, retryMs,
+          independent: c.independent,
+          lastFailureKind: c.lastFailureKind,
+        });
+      }
+    }
+  }
+
+  for (const entry of direct) {
+    const { r, key, status, at } = entry;
+    if (status === 499) {
+      if (weakSlowCancelRow(r, slowCancelMs)) weakEvents.push(key);
+      continue;
+    }
+    const kind = classifyRow(r, status);
+    if (ignored(kind)) continue;
+    const ok = status === 200 && !r.handed_on;
+    pushObs({
+      key, ok, at,
+      attempts: 1,
+      failedAttempts: ok ? 0 : 1,
+      retryMs: ok ? 0 : (positiveNumber(r.attempt_ms ?? r.ms) ?? 0),
+      row: ok ? r : null,
+      try: null,
+      traceAttempts: r.traceAttempts,
+      independent: r.initialChoice !== false,
+      lastFailureKind: ok ? null : (kind && kind !== 'unknown' ? kind : null),
+    });
+  }
+
+  observations.sort((a, b) => a.at - b.at || a.seq - b.seq);
+  for (const obs of observations) {
+    const s = ensure(obs.key);
+    const ageH = Number.isFinite(obs.at) ? Math.max(0, (now - obs.at) / 3600000) : 0;
     const w = Math.pow(0.5, ageH / decayHours);
     s.n += w;
     s.calls++;
-    if (Number(r.status) !== 200) {
+    s.attempts += Math.max(1, Number(obs.attempts) || 1);
+    s.failedAttempts += Math.max(0, Number(obs.failedAttempts) || 0);
+    s.retryMs += Math.max(0, Number(obs.retryMs) || 0);
+    s.events.push({ t: obs.at, ok: Boolean(obs.ok), independent: Boolean(obs.independent) });
+    if (obs.independent) {
+      s.independentCalls++;
+      s.independentEvents.push({ t: obs.at, ok: Boolean(obs.ok) });
+      if (obs.ok) {
+        s.independentOkCount++;
+        s.independentSuccessStreak++;
+      } else {
+        s.independentFailures++;
+      }
+    }
+    if (!obs.ok) s.independentSuccessStreak = 0;
+    if (obs.lastFailureKind) s.lastFailureKind = obs.lastFailureKind;
+    if (!obs.ok) {
       s.failures++;
       s.successStreak = 0;
-      if (Number.isFinite(at)) s.lastFailureAt = at;
+      if (Number.isFinite(obs.at)) s.lastFailureAt = obs.at;
       continue;
     }
     s.failures = 0;
     s.successStreak++;
     s.ok += w;
     s.okCount++;
-    const duration = positive(r.attempt_ms ?? r.ms);
+    const r = obs.row;
+    const t = obs.try;
+    const duration = positiveNumber(r?.attempt_ms ?? r?.ms ?? t?.ms ?? t?.millis);
     // Never substitute total duration for TTFT. Trace timings exclude earlier failovers.
-    const ttft = positive(r.attempt_ttft_ms ?? (r.traceAttempts > 1 ? null : r.ttft_ms));
-    const firstText = positive(r.first_text_ms);
-    const singleAttempt = r.traceAttempts === undefined || r.traceAttempts === 1;
+    const ttft = positiveNumber(r
+      ? (r.attempt_ttft_ms ?? (r.traceAttempts > 1 ? null : r.ttft_ms))
+      : (t?.ttft));
+    const firstText = positiveNumber(r?.first_text_ms ?? t?.firstText);
+    const singleAttempt = r?.traceAttempts === undefined || r?.traceAttempts === 1;
     const flow = duration && ttft && duration - ttft >= 50
       ? duration - ttft
-      : (singleAttempt ? positive(r.flow_ms) : null);
-    const speed = flow && Number(r.out) >= 32 ? Number(r.out) * 1000 / flow : null;
-    const input = (Number(r.in) || 0) + (Number(r.cache_read) || 0) + (Number(r.cache_write) || 0);
+      : (singleAttempt ? positiveNumber(r?.flow_ms) : null);
+    const speed = flow && Number(r?.out) >= 32 ? Number(r.out) * 1000 / flow : null;
+    const input = (Number(r?.in) || 0) + (Number(r?.cache_read) || 0) + (Number(r?.cache_write) || 0);
     const size = input < 16000 ? "small" : input < 128000 ? "medium" : "large";
-    const cache = input >= 16000 ? ((Number(r.cache_read) || 0) / input >= 0.5 ? "warm" : "cold") : "small";
-    const profile = `${r.effort || "unknown"}|${size}|${cache}`;
-    const output = Number(r.out) < 128 ? "short" : Number(r.out) < 1000 ? "medium" : "long";
-    s.samples.push({ w, ttft, firstText, duration, speed, profile, completionProfile: `${profile}|${output}`, endToEnd: positive(r.routeEndToEndMs ?? r.ms), endToEndTtft: positive(r.routeEndToEndTtft ?? r.ttft_ms) });
+    const cache = input >= 16000 ? ((Number(r?.cache_read) || 0) / input >= 0.5 ? "warm" : "cold") : "small";
+    const profile = `${r?.effort || "unknown"}|${size}|${cache}`;
+    const output = Number(r?.out) < 128 ? "short" : Number(r?.out) < 1000 ? "medium" : "long";
+    s.samples.push({ w, t: obs.at, ttft, firstText, duration, speed, profile, completionProfile: `${profile}|${output}`,
+      endToEnd: positiveNumber(r?.routeEndToEndMs ?? r?.ms ?? t?.ms), endToEndTtft: positiveNumber(r?.routeEndToEndTtft ?? r?.ttft_ms ?? t?.ttft) });
     if (ttft) s.latencies.push(ttft);
   }
+  for (const key of weakEvents) ensure(key).slowCanceled++;
   return stats;
 }
 
@@ -1550,7 +1800,9 @@ function restoreModelSelectionArgs(pid, saved = {}) {
 // 308 次）。所以 pluginLeft 里有它就无限期保留；纯缺失也要连续这么多轮才清，清必留日志。
 const TEMP_QUOTA_MISSING_LIMIT = 12;
 
-async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders, budget = null) {
+async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders, budget = null, options = {}) {
+  const resumeOnly = options.resumeOnly === true;
+  const handledResumes = options.handledResumes ?? new Set();
   const skip = new Set(cfg.skipProviders ?? []);
   const accounts = await readJson(paths.accounts, null);
   const checkinManaged = new Set((accounts?.accounts ?? [])
@@ -1583,10 +1835,13 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
   state.tempQuotaPaused ??= {};
   state.tempQuotaSkipped ??= {};
   const result = { paused: [], resumed: [], deferred: 0 };
-  const canAux = () => !budget || budget.canSpendMs(
+  // Existing quota pauses must recover before spending the headroom reserved for group work.
+  const canAux = (reserveGroupWrites = true) => !budget || budget.canSpendMs(
     Math.max(1, finite(cfg.scheduler?.rateReadEstimateMs, 10000)),
     1,
-    Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3)),
+    reserveGroupWrites
+      ? Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3))
+      : 0,
   );
   // providers.json 读不到（被非原子写/临时缺失）时既不能把记录当成「provider 已删除」
   // 清账，也不该发暂停/恢复命令：整轮等下一次。
@@ -1605,7 +1860,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
   // 旧版（曾用 magpie provider off --for 停调）的 state.tempQuotaOff：只有记录里的
   // edited 与当前一致（确认当时是插件关的、之后没人动过）才放回启用；缺 edited 或对
   // 不上就放弃接管，不覆盖人工 off；命令失败保留记录。
-  if (state.tempQuotaOff && typeof state.tempQuotaOff === "object") {
+  if (!resumeOnly && state.tempQuotaOff && typeof state.tempQuotaOff === "object") {
     for (const pid of Object.keys(state.tempQuotaOff)) {
       const rec = state.tempQuotaOff[pid] ?? {};
       delete state.tempQuotaOff[pid];
@@ -1644,7 +1899,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     const quotas = await readJson(paths.quotas, null);
     return tempQuotaReadings(quotas).get(pid)?.parsed ?? null;
   };
-  if (enabled) {
+  if (!resumeOnly && enabled) {
     for (const e of expiring ?? []) {
       const pid = e.providerId;
       if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
@@ -1656,7 +1911,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       // selection instead of being paused broadly.
       if (e.costKnown === false) continue;
       if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
-      if (state.tempQuotaPaused[pid]) continue;
+      if (state.tempQuotaPaused[pid] || handledResumes.has(pid)) continue;
       const cur = providerOf(pid);
       // 记录不在不等于站不在：插件 provider 没选过模型就不留记录，但它在组里照常被路由
       // （igrok 重装后就是这样）。组里有它就能按，按完 magpie 会为它写一条 picks 记录。
@@ -1713,9 +1968,12 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     await persist();
   }
   for (const pid of Object.keys(state.tempQuotaPaused)) {
-    if (result.paused.includes(pid)) continue; // 本轮刚暂停的不在同一轮里又还原
+    if (result.paused.includes(pid) || handledResumes.has(pid)) continue;
     const recorded = state.tempQuotaPaused[pid] ?? {};
     const cur = providerOf(pid);
+    // The priority pass only handles an owned, visible pause with a known cost.
+    // Missing records, manual changes and unknown costs stay in the full pass.
+    if (resumeOnly && (!cur || cur.off === true || cur.noModels !== true || recorded.costUnknown)) continue;
     // provider 记录暂时不在 providers.json 里，不代表站没了：插件卸载/改名时 magpie 会把
     // 只有 picks 的记录收进 pluginLeft（认不回来就一直躺着），重装后又以「全模型」重新
     // 出现。旧版在这里一轮看不到就清账，暂停就这么丢了（2026-12-24 igrok）。现在：
@@ -1826,8 +2084,11 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       if (!(Number.isFinite(parsed.available) && parsed.available >= threshold)) continue;
       why = `临时额度 $${parsed.available} 已恢复`;
     }
+    handledResumes.add(pid);
     if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] ${why}：还原 ${pid} 的模型选择`); continue; }
-    if (!canAux()) { result.deferred++; continue; }
+    // A verified recovery is higher priority than group tuning: do not let the
+    // same reserved group headroom defer it again on every tick.
+    if (!canAux(false)) { result.deferred++; continue; }
     const restored = restoreModelSelectionArgs(pid, recorded.saved ?? {});
     if (restored.error) {
       if (recorded.restoreError !== restored.error) {
@@ -1892,6 +2153,116 @@ async function applyContextRound(state, signals, index, cfg, now, log, dryRun, b
   return true;
 }
 
+function memberAvailability(g, member, servedModels, now = Date.now()) {
+  const parsed = memberModelOf(member);
+  const info = parsed ? servedModels?.get(parsed.pid) : null;
+  let reason = 'ok';
+  if (g.unavailable?.has(member)) reason = 'not-served';
+  if (info) {
+    if (info.off) reason = 'provider-off';
+    else if (info.endpointUnavailable) reason = 'endpoint-unavailable';
+    else if (info.ready === false) reason = 'not-ready';
+    else if (!info.listError && info.models?.size && info.fetched
+      && now - info.fetched <= 24 * 3600_000) {
+      const known = (id) => {
+        const lower = String(id).toLowerCase();
+        return info.models.has(id) || info.modelsLower?.has(lower)
+          || info.extra?.has(id) || info.extraLower?.has(lower);
+      };
+      if (!known(parsed.full) && !known(parsed.model)) reason = 'model-not-exposed';
+    }
+  }
+  return { available: reason === 'ok', reason };
+}
+
+function previousMemberAvailability(state, cliId, member) {
+  const dec = state?.decisions?.[cliId];
+  if (!Array.isArray(dec?.members)) return { snapshot: false, value: undefined };
+  const row = dec.members.find(m => m?.member === member);
+  return { snapshot: true, value: typeof row?.available === 'boolean' ? row.available : undefined };
+}
+
+// Availability comes from the current live census/catalog, never an off edit
+// timestamp. A transition to available starts a recovery epoch; only successes
+// observed after it can prove the member is healthy again.
+function updateAvailability(state, groups, servedModels, now) {
+  if (!state.availability || typeof state.availability !== 'object') state.availability = {};
+  const nowIso = new Date(now).toISOString();
+  const changedGroups = new Set();
+  const pendingGroups = new Set();
+  for (const g of groups) {
+    const prevGroup = state.availability[g.cliId] && typeof state.availability[g.cliId] === 'object'
+      ? state.availability[g.cliId] : {};
+    const nextGroup = {};
+    for (const member of g.members ?? []) {
+      const live = memberAvailability(g, member, servedModels, now);
+      const prev = prevGroup[member];
+      const old = previousMemberAvailability(state, g.cliId, member);
+      let rec;
+      if (prev && typeof prev === 'object' && typeof prev.available === 'boolean') {
+        rec = { ...prev };
+        if (prev.available !== live.available) {
+          rec.available = live.available;
+          rec.since = nowIso;
+          rec.changedAt = nowIso;
+          rec.reason = live.reason;
+          rec.recovery = live.available;
+          rec.kind = live.available ? 'recovered' : null;
+          changedGroups.add(g.cliId);
+        } else {
+          rec.reason = live.reason;
+          if (live.available && rec.recovery && !rec.kind) rec.kind = 'recovered';
+        }
+        rec.observedAt = nowIso;
+      } else {
+        let recovery = false, kind = null, changed = false;
+        if (typeof old.value === 'boolean') {
+          if (old.value !== live.available) changed = true;
+          if (old.value === false && live.available) { recovery = true; kind = 'recovered'; }
+        } else if (old.snapshot) {
+          if (live.available) { recovery = true; kind = 'new'; changed = true; }
+        } else {
+          const knownApplied = Boolean(state.applied?.[g.cliId]?.weights
+            && Object.hasOwn(state.applied[g.cliId].weights, member));
+          if (!knownApplied && live.available && state.decisions) { recovery = true; kind = 'new'; changed = true; }
+        }
+        rec = {
+          available: live.available,
+          since: nowIso,
+          observedAt: nowIso,
+          reason: live.reason,
+          recovery: live.available && recovery,
+          kind: live.available && recovery ? kind : null,
+        };
+        if (changed) {
+          rec.changedAt = nowIso;
+          changedGroups.add(g.cliId);
+        }
+      }
+      nextGroup[member] = rec;
+    }
+    state.availability[g.cliId] = nextGroup;
+    const decAt = Date.parse(state.decisions?.[g.cliId]?.at ?? '');
+    for (const rec of Object.values(nextGroup)) {
+      if (rec.changedAt && (!Number.isFinite(decAt) || Date.parse(rec.changedAt) > decAt)) {
+        pendingGroups.add(g.cliId);
+        break;
+      }
+    }
+  }
+  return { changedGroups, pendingGroups };
+}
+
+function markMemberAdded(state, cliId, member, now) {
+  if (!state.availability || typeof state.availability !== 'object') state.availability = {};
+  if (!state.availability[cliId] || typeof state.availability[cliId] !== 'object') state.availability[cliId] = {};
+  const nowIso = new Date(now).toISOString();
+  state.availability[cliId][member] = {
+    available: true, since: nowIso, observedAt: nowIso, reason: 'added',
+    recovery: true, kind: 'new', changedAt: nowIso,
+  };
+}
+
 async function runOnce(paths, state, options = {}) {
   const startedAt = performance.now();
   const raw = Object.hasOwn(options, "raw") ? options.raw : await readJson(paths.config, null);
@@ -1903,6 +2274,16 @@ async function runOnce(paths, state, options = {}) {
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
+  // Run the census before log/rate work so an owned quota pause can recover
+  // from a fresh tick budget. New pauses still wait for the full evidence pass.
+  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
+  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
+  const handledResumes = new Set();
+  const priorityQuota = groups.length && Object.keys(workingState.tempQuotaPaused ?? {}).length
+    ? await reconcileTempQuotaPause(paths, cfg, workingState, [], log, groupProviders, budget,
+      { resumeOnly: true, handledResumes })
+    : { deferred: 0 };
+
   let now = Date.now();
   let usageRows = [], routeRows = [];
   let logFailure = null;
@@ -1912,8 +2293,6 @@ async function runOnce(paths, state, options = {}) {
     logFailure = err;
     log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
   }
-  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
-  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
   const providersDoc = await readJson(paths.providers, null);
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
   const weightedRefs = new Set(groups.map((g) => g.cliId));
@@ -1938,7 +2317,7 @@ async function runOnce(paths, state, options = {}) {
     if (!byGroup.has(row.groupId)) byGroup.set(row.groupId, []);
     byGroup.get(row.groupId).push(row);
   }
-  const usage = usageStats(signals, index, cfg.halfLifeHours, now);
+  const usage = usageStats(signals, index, cfg.halfLifeHours, now, { slowCancelMs: cfg.health?.slowCancelMs });
   const balances = await loadBalances(paths, cfg, index);
   const credits = await loadCredits(paths, cfg, index, usageRows);
   const expiring = await loadExpiring(paths, cfg);
@@ -1964,9 +2343,11 @@ async function runOnce(paths, state, options = {}) {
       if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
     }
   }
-  const quotaResult = await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders, budget);
-  if (quotaResult.deferred) log(`temp quota: budget deferred ${quotaResult.deferred} transitions`);
-  const quotaBudgetBlocked = quotaResult.deferred > 0;
+  const quotaResult = await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders, budget,
+    { handledResumes });
+  const quotaDeferred = priorityQuota.deferred + quotaResult.deferred;
+  if (quotaDeferred) log(`temp quota: budget deferred ${quotaDeferred} transitions`);
+  const quotaBudgetBlocked = quotaDeferred > 0;
 
   workingState.applied ??= {};
   workingState.overrides ??= {};
@@ -1981,8 +2362,9 @@ async function runOnce(paths, state, options = {}) {
   const retryMinutes = Number(cfg.addRetryCooldownMinutes);
   const addRetryMs = (Number.isFinite(retryMinutes) && retryMinutes >= 0 ? retryMinutes : 30) * 60_000;
   const needServed = cfg.pruneStale !== false || cfg.addMissing !== false;
-  const servedModels = needServed ? await loadServedModels(paths, { now }) : null;
+  const servedModels = await loadServedModels(paths, { now });
   if (needServed && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员、不补新暴露成员");
+  const availabilityResult = updateAvailability(workingState, groups, servedModels, now);
   if (cfg.pruneStale === false) workingState.staleWatch = {};
   if (cfg.addMissing === false) workingState.addWatch = {};
   const seenGroups = new Set();
@@ -2018,6 +2400,8 @@ async function runOnce(paths, state, options = {}) {
     : budgetCap;
   const ordered = schedulerActive
     ? orderGroupCandidates(candidates, { activity, expiringProviders, state: workingState, now,
+      availabilityChanged: availabilityResult.changedGroups,
+      availabilityPending: availabilityResult.pendingGroups,
       cfg: { ...cfg, scheduler: { ...cfg.scheduler, maxGroupsPerTick: selectionCap } } })
     : candidates;
   const markChecked = (id) => {
@@ -2063,6 +2447,7 @@ async function runOnce(paths, state, options = {}) {
           if (cfg.dryRun) g.members = remainingAll;
           const appliedWeights = workingState.applied?.[g.cliId]?.weights;
           if (appliedWeights) for (const m of prune) delete appliedWeights[m];
+          for (const m of prune) delete workingState.availability?.[g.cliId]?.[m];
           delete workingState.staleWatch[g.cliId];
           report.pruned++;
         }
@@ -2089,6 +2474,7 @@ async function runOnce(paths, state, options = {}) {
           }
         }
         if (cfg.dryRun) g.members = [...g.members, ...ready];
+        for (const item of ready) markMemberAdded(workingState, g.cliId, item.member, now);
         delete workingState.addWatch[g.cliId];
         report.added++;
       }
@@ -2115,15 +2501,36 @@ async function runOnce(paths, state, options = {}) {
       continue;
     }
 
-    // 临期硬保障：把快到期的站置顶，走 order。pattern 组跳过：order 写 `models=`
-    // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。日志窗口
-    // 不可用时单次成本未知，本轮不按未知成本置顶任何站。
-    const hard = cfg.expiring.hardPriority && !isPatternGroup && !logFailure
-      ? expiring
+    const scoreGroupFor = (shares) => {
+      const availabilityMap = new Map();
+      const recoverySince = new Map();
+      for (const member of g.members) {
+        const rec = workingState.availability?.[g.cliId]?.[member];
+        if (!rec) continue;
+        availabilityMap.set(member, { available: rec.available !== false, reason: rec.reason ?? 'ok' });
+        if (rec.available !== false && rec.recovery && rec.since) {
+          const since = Date.parse(rec.since);
+          if (Number.isFinite(since)) recoverySince.set(member, { since, kind: rec.kind === 'new' ? 'new' : 'recovered' });
+        }
+      }
+      const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares, now, availability: availabilityMap, recoverySince });
+      return { rows, shares };
+    };
+
+    // Hard order is an explicit legacy option. It may move only a currently
+    // healthy, available, non-depleted member; a quota deadline never bypasses
+    // health, warmup, one-call cost or availability checks.
+    const hardCandidates = cfg.expiring.hardPriority && !isPatternGroup && !logFailure
+      ? [...new Set(expiring
         .filter((e) => e.costKnown !== false && e.usd >= cfg.expiring.minUsd && !e.depleted && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
-        .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid))
+        .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid)))]
       : [];
+    const scoredForPriority = hardCandidates.length
+      ? scoreGroupFor(actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150))
+      : null;
+    const hard = hardCandidates.filter(pid => scoredForPriority?.rows.some(r =>
+      r.pid === pid && r.available && r.state === 'healthy' && !r.quotaCapped));
 
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
@@ -2139,25 +2546,30 @@ async function runOnce(paths, state, options = {}) {
       continue;
     }
     if (!canLive()) { report.deferred++; continue; }
-    const shares = actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150);
-    // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
-    // 长上下文的留 turn（一轮之内不换，省缓存）。
-    const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares, now });
+    const scored = scoredForPriority ?? scoreGroupFor(actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150));
+    const { rows, shares } = scored;
     const pulled = rows.filter((r) => r.feedback && (r.feedback > 1.15 || r.feedback < 0.85))
       .map((r) => `${r.member.split("/")[0]}:${r.feedback.toFixed(2)}`);
     if (pulled.length) log(`${g.cliId}: 闭环校正 ${pulled.join(" ")}（样本 ${shares.total}）`);
-    const resting = rows.filter((r) => r.resting).map((r) => `${r.member}(${r.okCount}/${r.calls},weight=${r.weight})`);
+    const resting = rows.filter((r) => r.resting).map((r) => `${r.member}(${r.independentOkCount}/${r.independentCalls} independent,weight=${r.weight})`);
     if (resting.length) log(`${g.cliId}: 恢复/未测试成员 ${resting.join(",")}`);
     workingState.decisions ??= {};
     workingState.decisions[g.cliId] = {
       at: new Date(now).toISOString(), initialChoices: shares.total,
       members: rows.map(r => ({
         member: r.member, available: r.available, degraded: r.degraded,
+        state: r.state, reason: r.reason, evidence: r.evidence,
+        probing: r.state === 'probing', recovering: r.state === 'recovering', slowTtft: Boolean(r.slowTtft),
         calls: r.calls, successes: r.okCount, successRate: r.succ,
+        independentCalls: r.independentCalls, independentSuccesses: r.independentOkCount,
+        independentFailures: r.independentFailures, independentSuccessStreak: r.independentSuccessStreak,
+        recoveryCalls: r.recoveryCalls, recoverySuccesses: r.recoveryIndependentSuccesses,
         successStreak: r.successStreak, lastFailureAt: r.lastFailureAt,
         balanceUsd: r.balance, balanceFactor: r.balFactor, lowBalance: r.lowBalance,
         creditRemaining: r.creditRemaining, creditBurnPerDay: r.creditBurnPerDay, creditRunwayDays: r.creditRunwayDays,
         quality: r.qualityScore, score: r.score, weight: r.weight,
+        explorationCapped: Boolean(r.explorationCapped), explorationLimited: Boolean(r.explorationLimited),
+        expiringPriority: Boolean(r.expiringPriority), expiringCapped: Boolean(r.expiringCapped), expiringLimited: Boolean(r.expiringLimited),
         initialChoices: shares.counts.get(r.member) ?? 0,
       })),
     };

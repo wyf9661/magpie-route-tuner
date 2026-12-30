@@ -1,6 +1,12 @@
 // Shared by Bun and the synchronous gateway sandbox. No filesystem or host APIs.
-const RATE_LIMIT_REFUSAL_RE = /rate[-_.]?limit|retry[- ]after|try again later|(?:tokens?|requests?)\s*(?:per|a)\s*[- ]?\s*(?:second|minute|hour|day|week|month)|per[- ]?\s*(?:second|minute|hour|day|week|month)|\b(?:TPM|RPM)\b/i;
+const RATE_LIMIT_REFUSAL_RE = /rate[-_.]?limit|retry[- ]after|try again later|(?:tokens?|requests?)\s*(?:per|a)\s*[- ]?\s*(?:second|minute|hour|day|week|month)|per[- ]?\s*(?:second|minute|hour|day|week|month)|\b(?:TPM|RPM|RPH|RPD)\b|请求过于频繁|请求太多|请稍后再试/i;
 const CONTEXT_REFUSAL_RE = /context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|context (?:length|window) limit (?:is|exceeded)|context window (?:is )?exceeded|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|上下文[^。\n]{0,20}(?:接近|达到|已达)[^。\n]{0,20}(?:上限|limit)|(?:超|过)(?:了)?(?:模型)?(?:最大)?上下文|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit/i;
+const QUOTA_REFUSAL_RE = /\b(?:quota|credit|balance)\b.{0,48}\b(?:exhausted|insufficient|exceeded|depleted|reached)\b|\binsufficient[_ ](?:quota|credits?|balance)\b|\b(?:exceeded|reached|used up|out of)\b.{0,40}\b(?:quota|credits?|balance)\b|\bdaily (?:quota|limit)\b.{0,40}\b(?:exceeded|reached|exhausted)\b|\b(?:exceeded|reached).{0,24}\bdaily (?:quota|limit)\b|\bbalance\b.{0,16}\b(?:is )?too low\b|额度(?:不足|已耗尽|用完)|余额(?:不足|已耗尽|用完)|每日额度.{0,10}(?:用完|耗尽|不足)/i;
+const MODEL_PAUSED_RE = /\bmodel[_ ]?paused\b|\bmodel\b[^\n]{0,80}\b(?:is |are )?(?:currently )?(?:paused|suspended|deactivated|temporarily unavailable)\b|\b(?:paused|suspended|deactivated) model\b|模型[^\n]{0,24}(?:已)?(?:暂停|停用|下线)/i;
+const NO_MODEL_RE = /\bno (?:available )?(?:models?|channels?|endpoints?)\b|\bno (?:model|channel|endpoint)\b[^\n]{0,40}\b(?:available|found|configured)\b|\bmodel\b[^\n]{0,48}\b(?:not found|does not exist|not available|unavailable|unsupported)\b|\b(?:unknown|missing|unsupported) model\b|无可用渠道|没有可用(?:模型|渠道)|模型(?:不存在|不可用|未找到|不支持)/i;
+const PROTOCOL_REFUSAL_RE = /\b(?:unsupported|invalid|unknown|bad) (?:protocol|endpoint|api (?:format|version)|content[- ]type|wire format)\b|\bprotocol (?:error|mismatch|not supported)\b|\bnot supported (?:for|by) (?:this )?(?:endpoint|protocol|api)\b|\bresponse_format\b[^\n]{0,30}\bnot supported\b|协议[^\n]{0,12}(?:错误|不支持)|端点[^\n]{0,12}不支持/i;
+const POLICY_REFUSAL_RE = /\b(?:content[_ ]?policy|usage[_ ]?policy|policy violation|violates? (?:the )?policy|safety (?:filter|policy|system)|moderation|content[_ ]?filter|filtered (?:by|due to)|response was filtered|blocked by (?:safety|policy)|sensitive content|refused by (?:safety|policy))\b|内容(?:政策|审核|过滤|违规)|敏感内容|拒绝回答/i;
+const SHAPE_REFUSAL_RE = /\binvalid[_ ]request(?:_error)?\b|\binvalid (?:parameter|parameter value|argument|field|type|value|schema)\b|\bmissing required\b|\brequired (?:field|parameter)\b|\b(?:schema|validation) (?:error|failed|failure)\b|\bmalformed (?:request|json|body)\b|\bjson (?:parse|decode|syntax)\b|\bunexpected (?:field|parameter|property)\b|\bunknown (?:field|parameter)\b|\bunsupported (?:parameter|field)\b|\bmust be (?:a|an|one of)\b|\brequest (?:body|shape|payload)\b[^\n]{0,24}\b(?:invalid|malformed|missing|required)\b|参数[^\n]{0,12}(?:错误|无效|缺失)|请求(?:体|格式)[^\n]{0,12}(?:错误|无效|缺少)/i;
 
 function scaledNumber(raw, suffix) {
   const cleaned = String(raw ?? '').replace(/,/g, '');
@@ -51,25 +57,33 @@ export function parseContextRefusal(msg) {
 }
 
 function sessionHint(text) {
+  const turnLimit = /(?:\b(?:session|conversation|dialogue)\b[^\n]{0,60}\b(?:model\s+)?(?:turn|message|round)s?\b[^\n]{0,40}\b(?:limit|reached|exceeded|maximum|max|cap)\b|\b(?:reached|exceeded|maximum|max(?:imum)?)\b[^\n]{0,40}\b(?:model\s+)?(?:turn|round)s?\b|\b\d+\s+(?:model\s+)?turns?\b[^\n]{0,30}\b(?:limit|reached|exceeded|maximum|max|cap)\b|(?:会话|对话|轮次|轮数)[^。\n]{0,24}(?:上限|达到|超过|已达|限制)|(?:达到|超过|已回复|上限)[^。\n]{0,16}(?:\d+\s*轮|轮数|轮次))/i;
   return /(?:会话|session|conversation)[^。\n]{0,55}(?:上下文|context)[^。\n]{0,24}(?:接近|达到|已达|near|reached)/i.test(text)
+    || turnLimit.test(text)
     || /(?:\b(?:start|open|create) (?:a )?new (?:session|conversation)\b|新开.{0,5}会话|开始新会话)/i.test(text)
       && /\b\d+\s+(?:model\s+)?turns\b|\d+\s*轮|context|上下文/i.test(text);
 }
 
-// Unrecognized 429s remain reliability observations.
+// Unrecognized 400/429s remain reliability observations. Only refusals with a
+// clearly non-site scope are classified away from site reliability.
 export function classifyRefusal(msg, status) {
   const text = String(msg ?? '');
   if (/\b(?:concurrent|concurrency|simultaneous)\b|并发/i.test(text) && status === 429) return 'concurrency';
-  if (/\b(?:quota|credit|balance)\b.{0,48}\b(?:exhausted|insufficient|exceeded|depleted)\b|\binsufficient[_ ](?:quota|credits?|balance)\b|额度(?:不足|已耗尽)/i.test(text)) return 'quota';
-  if (RATE_LIMIT_REFUSAL_RE.test(text)) return status === 429 ? 'rate' : 'unknown';
+  if (QUOTA_REFUSAL_RE.test(text)) return 'quota';
+  if (RATE_LIMIT_REFUSAL_RE.test(text)) return 'rate';
   if (sessionHint(text)) return 'session';
   if (CONTEXT_REFUSAL_RE.test(text)) return 'context';
+  if (MODEL_PAUSED_RE.test(text)) return 'model-paused';
+  if (NO_MODEL_RE.test(text)) return 'no-model';
+  if (PROTOCOL_REFUSAL_RE.test(text)) return 'protocol';
+  if (POLICY_REFUSAL_RE.test(text)) return 'policy';
+  if (SHAPE_REFUSAL_RE.test(text)) return 'shape';
   return 'unknown';
 }
 
 export function isContextRefusal(msg) {
   const text = String(msg ?? '');
-  return !RATE_LIMIT_REFUSAL_RE.test(text) && CONTEXT_REFUSAL_RE.test(text);
+  return !RATE_LIMIT_REFUSAL_RE.test(text) && !sessionHint(text) && CONTEXT_REFUSAL_RE.test(text);
 }
 
 // Include tools, calls and instructions. Charge images once, not by base64 size.

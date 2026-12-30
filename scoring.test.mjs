@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { scoreGroup } from './scoring.mjs';
 import { __test } from './tuner-core.mjs';
-const cfg={minWeight:8,maxRatio:3,restingWeight:4,gamma:.6,priorSamples:4,balanceScale:.35,balanceMinFactor:.6,balanceMaxFactor:1.4,lowBalanceUsd:1,warmupSuccesses:3,warmupMaxRatio:2,exponents:{quality:1,balance:1,price:1},metrics:{minSamples:5,weights:{ttft:0,firstText:0,duration:0,endToEnd:0,speed:0}},health:{minSamples:5,minSuccessRate:.75,failureStreak:3},feedback:{enabled:false,minSamples:40,strength:.3},expiring:{minUsd:.3,boostHours:24,boost:2},secondaryMax:1.25};
+const cfg={minWeight:8,maxRatio:3,restingWeight:4,gamma:.6,priorSamples:4,balanceScale:.35,balanceMinFactor:.6,balanceMaxFactor:1.4,lowBalanceUsd:1,warmupSuccesses:3,warmupMaxRatio:2,exponents:{quality:1,balance:1,price:1},metrics:{minSamples:5,weights:{ttft:0,firstText:0,duration:0,endToEnd:0,speed:0}},health:{minSamples:5,minSuccessRate:.75,failureStreak:3},feedback:{enabled:false,minSamples:40,strength:.3},exploration:{enabled:false,minShare:.1,minChoices:3},expiring:{minUsd:.3,boostHours:24,hardHours:2,priorityShare:0,boost:2},secondaryMax:1.25};
 const good={n:100,ok:100,calls:100,okCount:100,samples:[],failures:0};
 const empty={n:0,ok:0,calls:0,okCount:0,samples:[],failures:0};
 const bad={...good,ok:0,okCount:0,failures:5};
-function run({stats={poor:good,rich:good,new:empty},balance={poor:2,rich:100},credits={},rates={},unavailable=[],options={},shares={eligible:true,total:0,counts:new Map()}}={}){
+function run({stats={poor:good,rich:good,new:empty},balance={poor:2,rich:100},credits={},rates={},unavailable=[],expiring=[],options={},shares={eligible:true,total:0,counts:new Map()}}={}){
  const group={members:Object.keys(stats).map(p=>p+'/model'),unavailable:new Set(unavailable.map(p=>p+'/model'))};
- const c={...cfg,...options,feedback:{...cfg.feedback,...options.feedback}};
- return scoreGroup(group,{usage:new Map(Object.entries(stats).map(([p,s])=>[p+'/model',s])),balances:new Map(Object.entries(balance)),credits:new Map(Object.entries(credits)),rates:new Map(Object.entries(rates)),expiring:[],cfg:c,shares});
+ const c={...cfg,...options,feedback:{...cfg.feedback,...options.feedback},expiring:{...cfg.expiring,...options.expiring},exploration:{...cfg.exploration,...options.exploration}};
+ return scoreGroup(group,{usage:new Map(Object.entries(stats).map(([p,s])=>[p+'/model',s])),balances:new Map(Object.entries(balance)),credits:new Map(Object.entries(credits)),rates:new Map(Object.entries(rates)),expiring,cfg:c,shares});
 }
 const by=(rows,p)=>rows.find(r=>r.pid===p);
 test('healthy rich site receives more weight than healthy poor site',()=>{
@@ -17,6 +17,31 @@ test('healthy rich site receives more weight than healthy poor site',()=>{
 });
 test('unobserved site receives probeWeight exploration rather than failed-site weight',()=>{
  const r=run();assert.equal(by(r,'new').weight,2);assert.equal(by(r,'new').state,'probing');assert.equal(by(r,'new').resting,true);
+});
+test('a new member receives a natural exploration share without violating the healthy floor',()=>{
+ const r=run({options:{exploration:{enabled:true,minShare:.1,minChoices:3}}});
+ const total=r.reduce((sum,x)=>sum+x.weight,0);
+ assert.equal(by(r,'new').weight,2);
+ assert.ok(by(r,'new').weight/total>=.1);
+ assert.ok(by(r,'poor').weight>=8);
+ assert.ok(by(r,'rich').weight>=8);
+ assert.ok(by(r,'rich').weight<=24);
+});
+test('healthy near-expiry quota gets a bounded share while unhealthy quota is not promoted',()=>{
+ const now=Date.now();
+ const expiring=[{providerId:'exp',usd:1,available:1,stopUsd:.02,costKnown:true,expiresAt:now+3600000}];
+ const stats={exp:good,a:good,b:good,c:good,d:good};
+ const rows=run({stats,balance:{},expiring,options:{expiring:{priorityShare:.3}},});
+ const byPid=Object.fromEntries(rows.map(r=>[r.pid,r]));
+ const total=rows.reduce((sum,r)=>sum+r.weight,0);
+ assert.equal(byPid.exp.expiringPriority,true);
+ assert.ok(byPid.exp.weight/total>=.3);
+ for(const p of ['a','b','c','d']) assert.ok(byPid[p].weight>=8);
+ const failing=run({stats:{...stats,exp:bad},balance:{},expiring,options:{expiring:{priorityShare:.3}}});
+ const badRow=by(failing,'exp');
+ assert.equal(badRow.state,'degraded');
+ assert.equal(badRow.expiringPriority,false);
+ assert.equal(badRow.weight,4);
 });
 test('low balance caps healthy site at minimum',()=>{
  const r=run({balance:{poor:.5,rich:100}});assert.equal(by(r,'poor').weight,8);assert.equal(by(r,'poor').lowBalance,true);
@@ -27,6 +52,18 @@ test('low balance never promotes an all-failed site',()=>{
 test('low balance never promotes a failing streak',()=>{
  const r=run({stats:{poor:{...good,ok:97,okCount:97,failures:3},rich:good},balance:{poor:.5,rich:100}});assert.equal(by(r,'poor').weight,4);assert.equal(by(r,'poor').degraded,true);
 });
+test('the default failure streak degrades after two fresh independent failures, but not one',()=>{
+ const now=Date.now();
+ const cfg=__test.withDefaults({});
+ const make=(n)=>({n:0,ok:0,calls:n,okCount:0,failures:n,successStreak:0,lastFailureAt:now,
+  events:Array.from({length:n},(_,i)=>({t:now-(n-i)*1000,ok:false}))});
+ const score=stats=>scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',stats],['rich/model',good]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg,now,
+ });
+ assert.notEqual(by(score(make(1)),'poor').state,'degraded');
+ assert.equal(by(score(make(2)),'poor').state,'degraded');
+});
+
 test('fresh consecutive failures degrade a new site before the normal sample floor',()=>{
  const now=Date.now();
  const failing={n:3,ok:0,calls:3,okCount:0,failures:3,successStreak:0,lastFailureAt:now,events:[
@@ -66,7 +103,7 @@ test('invalid failure streak values use the safe default threshold',()=>{
  const now=Date.now();
  const oneFailure={n:1,ok:0,calls:1,okCount:0,failures:1,successStreak:0,lastFailureAt:now,events:[{t:now,ok:false}]};
  for (const invalid of [null,'',false,0]) {
-  assert.equal(__test.withDefaults({health:{failureStreak:invalid}}).health.failureStreak,3);
+  assert.equal(__test.withDefaults({health:{failureStreak:invalid}}).health.failureStreak,2);
   const rows=scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
    usage:new Map([['poor/model',oneFailure],['rich/model',good]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],
    cfg:{...cfg,warmupSuccesses:1,health:{...cfg.health,failureStreak:invalid,minSamples:8,minSuccessRate:0}},now,
@@ -585,6 +622,17 @@ test('degraded site inside probe backoff drops to weight one, then probes again'
  assert.ok(by(r3,'poor').weight>1);
 });
 
+test('routing defaults preserve cache affinity and bounded exploration/expiry shares',()=>{
+ const d=__test.withDefaults({});
+ assert.equal(d.stays,'auto');
+ assert.deepEqual(d.exploration,{enabled:true,minShare:.1,minChoices:3});
+ assert.equal(d.expiring.priorityShare,.2);
+ const explicit=__test.withDefaults({stays:'turn',exploration:{enabled:false,minShare:9,minChoices:0},expiring:{priorityShare:9}});
+ assert.equal(explicit.stays,'turn');
+ assert.deepEqual(explicit.exploration,{enabled:false,minShare:.5,minChoices:3});
+ assert.equal(explicit.expiring.priorityShare,.5);
+});
+
 test('probeWeight defaults to 2 and is configured as an integer within 1..minWeight',()=>{
  const d=__test.withDefaults({});
  assert.equal(d.probeWeight,2);
@@ -618,6 +666,59 @@ test('degraded members keep restingWeight 4 separate from unknown probe weight 2
  assert.equal(by(r,'poor').state,'degraded');
  assert.equal(by(r,'poor').weight,4);
  assert.notEqual(by(r,'poor').weight,2);
+});
+
+test('warmup and recovery count independent choices instead of sticky follow-up successes',()=>{
+ const now=Date.now();
+ const warm={n:12,ok:12,calls:12,okCount:12,successStreak:12,failures:0,
+  independentCalls:2,independentOkCount:2,independentFailures:0,independentSuccessStreak:2,
+  independentEvents:[{t:now-2000,ok:true},{t:now-1000,ok:true}],
+  events:Array.from({length:12},(_,i)=>({t:now-12000+i*1000,ok:true}))};
+ const rows=scoreGroup({members:['new/model','healthy/model'],unavailable:new Set()},{
+  usage:new Map([['new/model',warm],['healthy/model',{...good,independentCalls:20,independentOkCount:20,independentSuccessStreak:20}]]),
+  balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg:{...cfg,exploration:{enabled:false}},now,
+ });
+ assert.equal(by(rows,'new').state,'probing');
+ assert.equal(by(rows,'new').weight,6);
+ assert.equal(by(rows,'new').evidence.successes,12);
+ assert.equal(by(rows,'new').evidence.independentSuccesses,2);
+ const recoverySince=now-5000;
+ const recovering=scoreGroup({members:['new/model','healthy/model'],unavailable:new Set()},{
+  usage:new Map([['new/model',{...warm,independentCalls:4,independentOkCount:4,independentSuccessStreak:4,
+    independentEvents:[{t:now-4000,ok:true},{t:now-3000,ok:true},{t:now-2000,ok:false},{t:now-1000,ok:true}],
+    events:[{t:now-4000,ok:true,independent:true},{t:now-3000,ok:true,independent:true},{t:now-2000,ok:false,independent:false},{t:now-1000,ok:true,independent:true}]}],
+   ['healthy/model',{...good,independentCalls:20,independentOkCount:20,independentSuccessStreak:20}]]),
+  balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg:{...cfg,exploration:{enabled:false}},now,
+  recoverySince:new Map([['new/model',{since:recoverySince,kind:'recovered'}]]),
+ });
+ assert.equal(by(recovering,'new').state,'recovering');
+ assert.equal(by(recovering,'new').recoverySuccessStreak,1);
+});
+
+test('sticky successes cannot clear a fresh failure burst before three independent recoveries',()=>{
+ const now=Date.now();
+ const cfg=__test.withDefaults({exploration:{enabled:false}});
+ const priorFailures=[{t:now-4000,ok:false,independent:true},{t:now-3000,ok:false,independent:true}];
+ const pending={n:3,ok:1,calls:3,okCount:1,samples:[],failures:0,successStreak:1,lastFailureAt:now-3000,
+  independentCalls:2,independentOkCount:0,independentFailures:2,independentSuccessStreak:0,
+  independentEvents:priorFailures,events:[...priorFailures,{t:now-1000,ok:true,independent:false}]};
+ const score=stats=>scoreGroup({members:['poor/model','rich/model'],unavailable:new Set()},{
+  usage:new Map([['poor/model',stats],['rich/model',good]]),balances:new Map(),credits:new Map(),rates:new Map(),expiring:[],cfg,now,
+ });
+ const stillDegraded=by(score(pending),'poor');
+ assert.equal(stillDegraded.state,'degraded');
+ assert.equal(stillDegraded.weight,1);
+ const recoveryEvents=[
+  ...pending.events,
+  {t:now-700,ok:true,independent:true},
+  {t:now-500,ok:true,independent:true},
+  {t:now-300,ok:true,independent:true},
+ ];
+ const recovered=by(score({...pending,n:6,ok:4,calls:6,okCount:4,successStreak:4,
+  independentCalls:5,independentOkCount:3,independentSuccessStreak:3,
+  independentEvents:[...priorFailures,{t:now-700,ok:true},{t:now-500,ok:true},{t:now-300,ok:true}],events:recoveryEvents}), 'poor');
+ assert.equal(recovered.state,'healthy');
+ assert.equal(recovered.recoverySuccessStreak,3);
 });
 
 test('availability recovery requires three post-recovery successes and ignores old history',()=>{

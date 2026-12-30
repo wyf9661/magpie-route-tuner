@@ -77,6 +77,56 @@ test('unknown 400 remains a failure in aggregated and legacy rows', () => {
   assert.equal(all.get('b/m').failures, 1);
 });
 
+test('sticky follow-ups remain reliability evidence but do not count as independent probe choices', () => {
+  const usage = [1, 2, 3, 4].map(id => row({ route_id: id, provider: 'a', model: 'm', status: 200 }));
+  const traces = [1, 2, 3, 4].map(id => ({
+    id, time: at(), group: { ref: 'auto/m', affinity: 'turn' },
+    affinity: id % 2 ? { mode: 'turn', why: id === 1 ? 'first' : 'new-turn', kept: false }
+      : { mode: 'turn', why: 'turn', kept: true },
+    tries: [{ id: 'a', model: 'm', status: 200, done: true }],
+  }));
+  const s = stats(attachRouteSignals(usage, traces, index, new Set(['auto/m']))).get('a/m');
+  assert.equal(s.calls, 4);
+  assert.equal(s.okCount, 4);
+  assert.equal(s.independentCalls, 2);
+  assert.equal(s.independentOkCount, 2);
+  assert.equal(s.independentSuccessStreak, 2);
+});
+
+test('a sticky failure resets recovery streak without becoming an independent probe choice', () => {
+  const usage = [1, 2, 3].map(id => row({ route_id: 40 + id, provider: 'a', model: 'm', status: id === 3 ? 502 : 200 }));
+  const traces = [1, 2, 3].map(id => ({
+    id: 40 + id, time: at(), group: { ref: 'auto/m', affinity: 'turn' },
+    affinity: id === 3 ? { mode: 'turn', why: 'turn', kept: true }
+      : { mode: 'turn', why: id === 1 ? 'first' : 'new-turn', kept: false },
+    tries: [{ id: 'a', model: 'm', status: id === 3 ? 502 : 200, done: true }],
+  }));
+  const s = stats(attachRouteSignals(usage, traces, index, new Set(['auto/m']))).get('a/m');
+  assert.equal(s.calls, 3);
+  assert.equal(s.failures, 1);
+  assert.equal(s.independentCalls, 2);
+  assert.equal(s.independentOkCount, 2);
+  assert.equal(s.independentSuccessStreak, 0);
+});
+
+test('a failover success is not counted as an independent initial choice for the fallback', () => {
+  const usage = [row({ route_id: 25, provider: 'b', model: 'm', status: 200, handed_on: false })];
+  const traces = [{
+    id: 25, time: at(), group: { ref: 'auto/m' }, affinity: { mode: 'turn', why: 'first', kept: false },
+    tries: [
+      { id: 'a', model: 'm', status: 502, ms: 40, done: true },
+      { id: 'b', model: 'm', status: 200, ms: 200, done: true },
+    ],
+  }];
+  const all = stats(attachRouteSignals(usage, traces, index, new Set(['auto/m'])));
+  assert.equal(all.get('a/m').independentCalls, 1);
+  assert.equal(all.get('a/m').independentFailures, 1);
+  assert.equal(all.get('b/m').calls, 1);
+  assert.equal(all.get('b/m').okCount, 1);
+  assert.equal(all.get('b/m').independentCalls, 0);
+  assert.equal(all.get('b/m').independentOkCount, 0);
+});
+
 test('trace tries attribute failover failures to each actual candidate once', () => {
   const usage = [row({ route_id: 21, provider: 'b', model: 'm', status: 200, handed_on: false })];
   const traces = [{

@@ -16,7 +16,7 @@ async function fixture(t, groups, cfg = {}) {
     await rm(dir, { recursive: true, force: true });
   });
   await mkdir(paths.base);
-  await writeFile(paths.config, JSON.stringify({ enabled: true, addMissing: false, pruneStale: false, ...cfg }));
+  await writeFile(paths.config, JSON.stringify({ enabled: true, addMissing: false, pruneStale: false, stays: 'turn', ...cfg }));
   await writeFile(paths.providers, JSON.stringify({ providers: [] }));
   await writeFile(join(dir, 'groups'), groups.join('\n'));
   await writeFile(bin, `#!/bin/sh
@@ -31,7 +31,8 @@ case "$1 $2" in
     case "$3" in
       auto/reject) exit 1 ;;
       auto/pin) : > pinned ;;
-      auto/good) : > weighted ;;
+      auto/good)
+        if test "$5" = stays=auto; then : > weighted-auto; else : > weighted; fi ;;
       auto/conflict) : > conflicted ;;
       auto/mixed) : > mixed ;;
       auto/order-extra) : > ordered ;;
@@ -96,7 +97,9 @@ case "$1 $2" in
   'group auto/stable-'*)
     printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 b/m  B · weight 2\\n' ;;
   'group auto/good')
-    if test -f weighted; then
+    if test -f weighted-auto; then
+      printf 'routing weight\\nstays auto\\nmodels 1 c/m  C · weight 2\\n       2 d/m  D · weight 2\\n'
+    elif test -f weighted; then
       printf 'routing weight\\nstays turn\\nmodels 1 c/m  C · weight 2\\n       2 d/m  D · weight 2\\n'
     else
       printf 'routing smart\\nstays auto\\nmodels 1 c/m  C\\n       2 d/m  D\\n'
@@ -106,6 +109,15 @@ esac
 `, { mode: 0o700 });
   process.env.MAGPIE_BIN = bin;
   return { dir, paths, calls: () => readFile(join(dir, 'calls'), 'utf8') };
+}
+
+async function writeSuccessRows(paths, providers) {
+  const now = Date.now();
+  const rows = providers.flatMap(provider => Array.from({ length: 3 }, (_, i) => ({
+    t: new Date(now - (3 - i) * 1000).toISOString(), provider, model: 'm', status: 200,
+    in: 100, out: 100, ms: 200, ttft_ms: 80,
+  })));
+  await writeFile(paths.usage, `${rows.map(row => JSON.stringify(row)).join('\n')}\n`);
 }
 
 test('a failed group read or a manual change must never fall through to a write', async t => {
@@ -169,10 +181,29 @@ test('hard priority orders the live full member list and reads back', async t =>
   const { paths, calls } = await fixture(t, ['Pin  auto/order-extra  weight · stays turn a/m · b/m'], { expiring: {
     hardPriority: true, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
   } });
+  await writeSuccessRows(paths, ['a', 'b']);
   const report = await runOnce(paths, {});
   assert.equal(report.overridden, 1);
   assert.deepEqual(report.failures, []);
   assert.match(await calls(), /group set auto\/order-extra routing=order stays=turn models=a\/m,b\/m,c\/m/);
+});
+
+test('cache-aware auto affinity is the default for weighted groups', async t => {
+  const { paths, calls } = await fixture(t, ['Healthy  auto/good  smart c/m · d/m'], { stays: undefined });
+  const report = await runOnce(paths, {});
+  assert.equal(report.tuned, 1);
+  assert.match(await calls(), /routing=weight stays=auto/);
+});
+
+test('hard priority does not route an untested expiring member ahead of healthy peers', async t => {
+  const { paths, calls } = await fixture(t, ['Healthy  auto/good  smart c/m · d/m'], { expiring: {
+    hardPriority: true, manual: [{ providerId: 'c', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
+  } });
+  const report = await runOnce(paths, {});
+  assert.equal(report.overridden, 0);
+  assert.equal(report.tuned, 1);
+  assert.match(await calls(), /group set auto\/good routing=weight stays=turn/);
+  assert.doesNotMatch(await calls(), /routing=order/);
 });
 
 test('hard priority skips pattern live groups without blocking other tuning', async t => {
@@ -182,11 +213,11 @@ test('hard priority skips pattern live groups without blocking other tuning', as
   ], { expiring: {
     hardPriority: true, manual: [{ providerId: 'a', usd: 3, expiresAt: new Date(Date.now() + 3600000).toISOString() }],
   } });
+  await writeSuccessRows(paths, ['a', 'b', 'c', 'd']);
   const report = await runOnce(paths, {});
   assert.equal(report.overridden, 0);
-  assert.equal(report.failures[0].group, 'auto/patorder');
-  assert.equal(report.failures[0].phase, 'order-read');
-  assert.doesNotMatch(await calls(), /group set auto\/patorder/);
+  assert.ok(report.failures.some(x => x.group === 'auto/patorder' && x.phase === 'order-read'));
+  assert.doesNotMatch(await calls(), /group set auto\/patorder routing=order/);
   assert.match(await calls(), /group set auto\/good/);
 });
 
@@ -261,7 +292,7 @@ async function healthyUsage(paths) {
 }
 
 const writeConfig = (paths, cfg = {}) => writeFile(paths.config, JSON.stringify({
-  enabled: true, addMissing: false, pruneStale: false, ...cfg,
+  enabled: true, addMissing: false, pruneStale: false, stays: 'turn', ...cfg,
 }));
 
 test('a transient readback failure records intended weights and adopts matching live state', async t => {

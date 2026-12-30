@@ -91,16 +91,20 @@ const DEFAULTS = {
   warmupSuccesses: 3,
   warmupMaxRatio: 2,
   feedback: { enabled: true, samples: 150, strength: 0.3, minSamples: 40 },
-  stays: "turn",
+  // Keep new/recovered members from being starved by a mature high-weight peer.
+  // This only caps excess healthy weight; it never raises a probe above probeWeight
+  // or lowers the normal healthy floor below minWeight.
+  exploration: { enabled: true, minShare: 0.1, minChoices: 3 },
+  stays: "auto",
   staysGroups: {},
   gamma: 0.6,
   hysteresis: 2,
   exponents: { quality: 1.0, balance: 1.0, price: 1.0 },
   metrics: { minSamples: 5, weights: { ttft: 0.35, firstText: 0.15, duration: 0.2, endToEnd: 0.15, speed: 0.15 } },
-  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 3, streakWindowMinutes: 60, recoverySuccesses: 3, probeBackoffBaseMinutes: 5, probeBackoffCapMinutes: 60, slowTtftMs: 60000, slowTtftMinSamples: 5, slowTtftStreak: 2, slowCancelMs: 60000 },
+  health: { minSamples: 5, minSuccessRate: 0.75, failureStreak: 2, streakWindowMinutes: 60, recoverySuccesses: 3, probeBackoffBaseMinutes: 5, probeBackoffCapMinutes: 60, slowTtftMs: 60000, slowTtftMinSamples: 5, slowTtftStreak: 2, slowCancelMs: 60000 },
   secondaryMax: 1.25,
   balanceRefUsd: 20,
-  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, stopRouting: true, manual: [] },
+  expiring: { hardHours: 2, boostHours: 24, boost: 2.0, minUsd: 0.3, stopUsd: 0.3, hardPriority: false, priorityShare: 0.2, stopRouting: true, manual: [] },
   // 上下文极限：从站点 400 学每站每模型的真实上限，onProvider 发送前压 max_tokens，
   // 学到的值经 magpie model context 回写——手配 contexts 从此可省。
   contexts: { ...contextPolicy(), writeBack: true, forgetDays: 60 },
@@ -189,9 +193,14 @@ function withDefaults(cfg) {
   merged.health = { ...DEFAULTS.health, ...(cfg?.health ?? {}) };
   merged.health.failureStreak = positiveInteger(merged.health.failureStreak, DEFAULTS.health.failureStreak);
   merged.expiring = { ...DEFAULTS.expiring, ...(cfg?.expiring ?? {}) };
+  merged.expiring.priorityShare = clamp(finite(merged.expiring.priorityShare, DEFAULTS.expiring.priorityShare), 0, 0.5);
   merged.contexts = { ...DEFAULTS.contexts, ...(cfg?.contexts ?? {}) };
   merged.manage = { ...DEFAULTS.manage, ...(cfg?.manage ?? {}) };
   merged.feedback = { ...DEFAULTS.feedback, ...(cfg?.feedback ?? {}) };
+  merged.exploration = { ...DEFAULTS.exploration, ...(cfg?.exploration ?? {}) };
+  merged.exploration.enabled = cfg?.exploration?.enabled !== false;
+  merged.exploration.minShare = clamp(finite(merged.exploration.minShare, DEFAULTS.exploration.minShare), 0, 0.5);
+  merged.exploration.minChoices = positiveInteger(merged.exploration.minChoices, DEFAULTS.exploration.minChoices);
   merged.scheduler = { ...DEFAULTS.scheduler, ...(cfg?.scheduler ?? {}) };
   for (const key of Object.keys(DEFAULTS.scheduler)) {
     const fallback = DEFAULTS.scheduler[key];
@@ -788,6 +797,11 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
       s = {
         n: 0, ok: 0, calls: 0, okCount: 0, latencies: [], samples: [],
         failures: 0, successStreak: 0, lastFailureAt: 0, events: [],
+        // Reliability uses every real upstream observation. Promotion/probing
+        // uses only independent initial choices, so a sticky tool loop or a
+        // failover success cannot warm a new member by itself.
+        independentCalls: 0, independentOkCount: 0, independentFailures: 0,
+        independentSuccessStreak: 0, independentEvents: [],
         attempts: 0, failedAttempts: 0, retryMs: 0,
         slowCanceled: 0, lastFailureKind: null,
       };
@@ -840,11 +854,18 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
       if (!c) {
         c = { key, success: null, fail: false, failAt: 0, at: 0, lastFailureKind: null,
           usageAttempts: 0, usageFailed: 0, usageRetryMs: 0,
-          traceAttempts: 0, traceFailed: 0, traceRetryMs: 0, weakSlow: false };
+          traceAttempts: 0, traceFailed: 0, traceRetryMs: 0, weakSlow: false,
+          independent: false };
         candidates.set(key, c);
       }
       return c;
     };
+    const hasTrace = Array.isArray(bucket.traceTries) && bucket.traceTries.length > 0;
+    const hasChoiceFlags = bucket.rows.some(({ r }) => Object.hasOwn(r, 'initialChoice'));
+    const firstTrace = hasTrace ? bucket.traceTries.find(t => t && typeof t === 'object' && t.id) : null;
+    const firstKey = firstTrace
+      ? keyOf(resolvePid(firstTrace.id, index), firstTrace.model ?? bucket.rows[0]?.r?.served ?? bucket.rows[0]?.r?.model)
+      : null;
     for (const entry of bucket.rows) {
       const { r, key, status, at } = entry;
       if (status === 499) {
@@ -854,6 +875,7 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
       const kind = classifyRow(r, status);
       if (ignored(kind)) continue;
       const c = candidate(key);
+      if (!hasTrace && hasChoiceFlags && r.initialChoice === true) c.independent = true;
       c.at = Math.max(c.at, at);
       c.usageAttempts++;
       if (status === 200 && !r.handed_on) {
@@ -899,7 +921,15 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
         }
       }
     }
-    const hasTrace = Array.isArray(bucket.traceTries) && bucket.traceTries.length > 0;
+    const routeIndependent = hasChoiceFlags
+      ? bucket.rows.some(({ r }) => r.initialChoice === true)
+      : !hasTrace && candidates.size === 1;
+    if (routeIndependent && firstKey) {
+      const initial = candidates.get(firstKey);
+      if (initial) initial.independent = true;
+    } else if (routeIndependent && !hasChoiceFlags && candidates.size === 1) {
+      candidates.values().next().value.independent = true;
+    }
     for (const c of candidates.values()) {
       if (c.weakSlow) weakEvents.push(c.key);
       const attempts = (hasTrace && c.traceAttempts > 0 ? c.traceAttempts : c.usageAttempts) || 1;
@@ -910,11 +940,13 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
           key: c.key, ok: true, at: c.success.at, attempts, failedAttempts, retryMs,
           row: c.success.row ?? null, try: c.success.try ?? null,
           traceAttempts: hasTrace ? bucket.traceTries.length : undefined,
+          independent: c.independent,
           lastFailureKind: c.lastFailureKind,
         });
       } else if (c.fail) {
         pushObs({
           key: c.key, ok: false, at: c.failAt, attempts, failedAttempts, retryMs,
+          independent: c.independent,
           lastFailureKind: c.lastFailureKind,
         });
       }
@@ -938,6 +970,7 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
       row: ok ? r : null,
       try: null,
       traceAttempts: r.traceAttempts,
+      independent: r.initialChoice !== false,
       lastFailureKind: ok ? null : (kind && kind !== 'unknown' ? kind : null),
     });
   }
@@ -952,7 +985,18 @@ function usageStats(rows, index, halfLifeHours, now = Date.now(), options = {}) 
     s.attempts += Math.max(1, Number(obs.attempts) || 1);
     s.failedAttempts += Math.max(0, Number(obs.failedAttempts) || 0);
     s.retryMs += Math.max(0, Number(obs.retryMs) || 0);
-    s.events.push({ t: obs.at, ok: Boolean(obs.ok) });
+    s.events.push({ t: obs.at, ok: Boolean(obs.ok), independent: Boolean(obs.independent) });
+    if (obs.independent) {
+      s.independentCalls++;
+      s.independentEvents.push({ t: obs.at, ok: Boolean(obs.ok) });
+      if (obs.ok) {
+        s.independentOkCount++;
+        s.independentSuccessStreak++;
+      } else {
+        s.independentFailures++;
+      }
+    }
+    if (!obs.ok) s.independentSuccessStreak = 0;
     if (obs.lastFailureKind) s.lastFailureKind = obs.lastFailureKind;
     if (!obs.ok) {
       s.failures++;
@@ -2457,15 +2501,36 @@ async function runOnce(paths, state, options = {}) {
       continue;
     }
 
-    // 临期硬保障：把快到期的站置顶，走 order。pattern 组跳过：order 写 `models=`
-    // 会冲掉组的 pattern 规则（成员由规则实时算出），交给权重路径。日志窗口
-    // 不可用时单次成本未知，本轮不按未知成本置顶任何站。
-    const hard = cfg.expiring.hardPriority && !isPatternGroup && !logFailure
-      ? expiring
+    const scoreGroupFor = (shares) => {
+      const availabilityMap = new Map();
+      const recoverySince = new Map();
+      for (const member of g.members) {
+        const rec = workingState.availability?.[g.cliId]?.[member];
+        if (!rec) continue;
+        availabilityMap.set(member, { available: rec.available !== false, reason: rec.reason ?? 'ok' });
+        if (rec.available !== false && rec.recovery && rec.since) {
+          const since = Date.parse(rec.since);
+          if (Number.isFinite(since)) recoverySince.set(member, { since, kind: rec.kind === 'new' ? 'new' : 'recovered' });
+        }
+      }
+      const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares, now, availability: availabilityMap, recoverySince });
+      return { rows, shares };
+    };
+
+    // Hard order is an explicit legacy option. It may move only a currently
+    // healthy, available, non-depleted member; a quota deadline never bypasses
+    // health, warmup, one-call cost or availability checks.
+    const hardCandidates = cfg.expiring.hardPriority && !isPatternGroup && !logFailure
+      ? [...new Set(expiring
         .filter((e) => e.costKnown !== false && e.usd >= cfg.expiring.minUsd && !e.depleted && e.expiresAt > now && e.expiresAt - now <= cfg.expiring.hardHours * 3600000)
         .map((e) => e.providerId)
-        .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid))
+        .filter((pid) => g.members.some((m) => m.split("/")[0] === pid && !g.unavailable?.has(m)) && !skip.has(pid)))]
       : [];
+    const scoredForPriority = hardCandidates.length
+      ? scoreGroupFor(actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150))
+      : null;
+    const hard = hardCandidates.filter(pid => scoredForPriority?.rows.some(r =>
+      r.pid === pid && r.available && r.state === 'healthy' && !r.quotaCapped));
 
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
@@ -2481,25 +2546,12 @@ async function runOnce(paths, state, options = {}) {
       continue;
     }
     if (!canLive()) { report.deferred++; continue; }
-    const shares = actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150);
-    // 每个组可以单独指定 stays：便宜/短上下文的模型可以 off（每次重选），
-    // 长上下文的留 turn（一轮之内不换，省缓存）。
-    const availabilityMap = new Map();
-    const recoverySince = new Map();
-    for (const member of g.members) {
-      const rec = workingState.availability?.[g.cliId]?.[member];
-      if (!rec) continue;
-      availabilityMap.set(member, { available: rec.available !== false, reason: rec.reason ?? 'ok' });
-      if (rec.available !== false && rec.recovery && rec.since) {
-        const since = Date.parse(rec.since);
-        if (Number.isFinite(since)) recoverySince.set(member, { since, kind: rec.kind === 'new' ? 'new' : 'recovered' });
-      }
-    }
-    const rows = scoreGroup(g, { usage, balances, credits, rates, expiring, cfg, shares, now, availability: availabilityMap, recoverySince });
+    const scored = scoredForPriority ?? scoreGroupFor(actualShares(byGroup.get(g.cliId) ?? [], g, index, cfg.feedback?.samples ?? 150));
+    const { rows, shares } = scored;
     const pulled = rows.filter((r) => r.feedback && (r.feedback > 1.15 || r.feedback < 0.85))
       .map((r) => `${r.member.split("/")[0]}:${r.feedback.toFixed(2)}`);
     if (pulled.length) log(`${g.cliId}: 闭环校正 ${pulled.join(" ")}（样本 ${shares.total}）`);
-    const resting = rows.filter((r) => r.resting).map((r) => `${r.member}(${r.okCount}/${r.calls},weight=${r.weight})`);
+    const resting = rows.filter((r) => r.resting).map((r) => `${r.member}(${r.independentOkCount}/${r.independentCalls} independent,weight=${r.weight})`);
     if (resting.length) log(`${g.cliId}: 恢复/未测试成员 ${resting.join(",")}`);
     workingState.decisions ??= {};
     workingState.decisions[g.cliId] = {
@@ -2509,10 +2561,15 @@ async function runOnce(paths, state, options = {}) {
         state: r.state, reason: r.reason, evidence: r.evidence,
         probing: r.state === 'probing', recovering: r.state === 'recovering', slowTtft: Boolean(r.slowTtft),
         calls: r.calls, successes: r.okCount, successRate: r.succ,
+        independentCalls: r.independentCalls, independentSuccesses: r.independentOkCount,
+        independentFailures: r.independentFailures, independentSuccessStreak: r.independentSuccessStreak,
+        recoveryCalls: r.recoveryCalls, recoverySuccesses: r.recoveryIndependentSuccesses,
         successStreak: r.successStreak, lastFailureAt: r.lastFailureAt,
         balanceUsd: r.balance, balanceFactor: r.balFactor, lowBalance: r.lowBalance,
         creditRemaining: r.creditRemaining, creditBurnPerDay: r.creditBurnPerDay, creditRunwayDays: r.creditRunwayDays,
         quality: r.qualityScore, score: r.score, weight: r.weight,
+        explorationCapped: Boolean(r.explorationCapped), explorationLimited: Boolean(r.explorationLimited),
+        expiringPriority: Boolean(r.expiringPriority), expiringCapped: Boolean(r.expiringCapped), expiringLimited: Boolean(r.expiringLimited),
         initialChoices: shares.counts.get(r.member) ?? 0,
       })),
     };

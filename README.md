@@ -12,11 +12,11 @@ magpie plugin add ./plugins-local/route-tuner
 
 给 magpie 的自动路由组算权重，交给 magpie 自己的 `routing=weight` 分发。
 **不转发请求、不改 magpie 源码**，只通过 `magpie group set` 写组配置。
-切换发生在两次请求之间：一轮之内不换（`stays=turn`），下一轮重新按权重挑。
+切换发生在两次请求之间。默认 `stays=auto`：Magpie 在缓存仍值得复用时跨用户轮次保持原成员；缓存变冷、成员进入 rest，或权重份额需要再平衡时再选。它不是永久 session pin，也不会在已开始输出后重放流。
 
 ## 运维规则（可执行）
 
-- **健康组保持 `stays=turn`**：不要为单个慢站把整组改成 `stays=off`；健康站保留缓存和 turn 亲和。
+- **健康组默认 `stays=auto`**：让 Magpie 依缓存冷热与权重份额决定跨轮亲和；不要为单个慢站把整组改成 `stays=off`，也不要用 `stays=session` 把会话永久钉住。可用 `staysGroups` 对个别组显式覆盖。
 - **首 token 前切换**由 Magpie 核心的 FirstToken/failover 负责：只在尚未向客户端输出任何内容时切候选；route-tuner 只改下一轮的权重，不中途重放已开始的流。
 - **新站/恢复站先 probe**：`probeWeight` 默认 2，连续 3 次独立成功后才回到健康权重；目录恢复（off→on、endpointless→可用、成员重新暴露）一律重新进入探针期，不复用 off 前历史成功。
 - **不能把 weight=1 当 hard exclusion**：权重 1 仍会被加权轮转选中。真正停调只能用 `magpie provider models <pid> none`（仅看用量、保持启用）或人工 `off`；插件不会自动把人工 off 的站打开。
@@ -34,7 +34,7 @@ magpie plugin add ./plugins-local/route-tuner
 | 闭环 | `usage.jsonl` 里该组最近 150 次的实际落点 | 目标份额 vs 实际份额，跑偏了按比例掰回来（metapi balanced-v2 的思路） |
 
 ```
-score = 收缩后的成功率^eq × 延迟 × 余额^eb × 价格^ep      （临期额度再乘 boost）
+score = 收缩后的成功率^eq × 延迟 × 余额^eb × 价格^ep      （临期额度有限 boost；硬窗口健康额度有 share floor）
 weight = clamp(maxWeight × (score/组内最高分)^gamma, minWeight, maxWeight)
 
 未测试成员使用 probeWeight（默认 2）探针；少于 warmupSuccesses 次独立成功保持探针爬坡
@@ -57,13 +57,13 @@ correction = clamp((目标份额 / 实际份额)^strength, 0.8, 1.25)   # streng
 
 ## 谁不拿正经权重
 
-`decisions.<group>.members[]` 显式保存 `state`（`unavailable` / `probing` / `recovering` / `healthy` / `degraded`）、`reason` 和 `evidence`（calls/successes/successStreak/recoverySuccessStreak/failures/lastFailureAt/ttftSamples/slowTtftStreak/slowCanceled/availability reason 等）。
+`decisions.<group>.members[]` 显式保存 `state`（`unavailable` / `probing` / `recovering` / `healthy` / `degraded`）、`reason` 和 `evidence`（可靠性 calls/successes 与 independentCalls/independentSuccesses/independentSuccessStreak/recoverySuccessStreak/failures/lastFailureAt/TTFT 等）。
 
 - **不可用成员**（magpie 标 `(not served)`、provider off、endpointless/listError、模型未暴露、未 ready）：状态 `unavailable`，权重 1。只信实时 `magpie groups` 标注和 `providers-state.json` 的 endpoint/off/ready/listError/模型暴露证据；不摘成员、不自动 `provider on`。weight 1 仍会被抽中，不是 hard exclusion。
-- **未测试/新成员**（`probing`，`calls=0` 或独立成功 < `warmupSuccesses` 默认 3）：权重从 `probeWeight`（默认 2）起步，每个独立成功按 2 → 4 → 6 → 正常（≥8）爬坡，不直接拿 `minWeight`。新成员即使 usage 里有旧历史也从加入后的成功重新计数。
-- **恢复中的成员**（`recovering`）：目录/可用性恢复后从 `probeWeight` 起步；降级后已有成功回升从 `restingWeight` 起步，连续成功达到 `recoverySuccesses`（默认 3）才解除。恢复站必须从最近恢复之后重新连续成功，复用 off 前 3 次成功直接高权重是不允许的。
+- **未测试/新成员**（`probing`，独立成功 < `warmupSuccesses` 默认 3）：权重从 `probeWeight`（默认 2）起步，每个独立成功按 2 → 4 → 6 → 正常（≥8）爬坡，不直接拿 `minWeight`。健康/恢复证据只把该组的独立初始选择计作探针；sticky follow-up 与故障转交后的 fallback 成功仍用于可靠性，不替新站“凑”试用成功。新成员即使 usage 里有旧历史也从加入后的成功重新计数。
+- **恢复中的成员**（`recovering`）：目录/可用性恢复后从 `probeWeight` 起步；降级后已有成功回升从 `restingWeight` 起步，最近恢复之后连续 3 次独立成功才解除。sticky follow-up 和其他成员 failover 后的成功不计作该站探针；不复用恢复前的历史成功。
 - **已降级成员**（`degraded`）：权重从 `restingWeight`（默认 4）起步，每连续成功一次按 `recoverySuccesses` 线性回升，最多到 `minWeight`；无成功且在 Magpie 自身 rest/退避窗口内时为 1。未知探针与降级权重分开，不混用。
-- **成功次数不足 `warmupSuccesses`（默认 3）的历史阶段**：保持探针/爬坡，最高不超过正常健康范围；闭环 feedback 只作用于已健康的成员。
+- **新站机会**：未完成 `exploration.minChoices`（默认 3）个独立初始选择的 probe/recovery cohort，最多获得 10% 组权重自然试用份额；只压低健康成员超过 `minWeight` 的额外权重，不抬高探针权重、不生成合成请求。若健康 floor 使该份额数学上不可达，`explorationLimited` 会在 decisions 中标记，保留健康 floor。闭环 feedback 只作用于已健康成员。
 - **余额小于 `lowBalanceUsd`（默认 $1）**：只将权重封顶到 `minWeight`，不会提升失败成员。
 - **credits 账户 runway 小于 `lowBalanceRunwayDays`（默认 2 天）或剩余不大于 `creditFloor`**：同样只封顶到 `minWeight`，并移出闭环 feedback 池。credits 余额取 `quotas.json` 里 `Total credits` 窗口的 `limit - amount`（不把多个窗口相加），日均消耗取 `usage.jsonl` 该 provider 的 `credits` 在 `windowHours` 内的和；同 provider 多账号取最小剩余。没有消耗记录时 runway 视为无穷，不误伤。
 - 保留原健康阈值；余额多不能把故障站变成健康站。
@@ -109,15 +109,15 @@ correction = clamp((目标份额 / 实际份额)^strength, 0.8, 1.25)   # streng
 
 ## 健康判定与恢复
 
-`degraded` 通常需要 `calls >= health.minSamples`（默认 5）来判断成功率；但新站/恢复站的**新鲜连续失败**达到 `health.failureStreak`（默认 3）时会提前进入降级/探针退避。满足下面任一条：
+`degraded` 通常需要 `calls >= health.minSamples`（默认 5）来判断成功率；但新站/恢复站的**新鲜连续失败**达到 `health.failureStreak`（默认 2）时会提前进入降级/探针退避。满足下面任一条：
 
 - 窗口内衰减成功率 `< health.minSuccessRate`（默认 0.75）；
-- 连续失败 `>= health.failureStreak`（默认 3），**且最后一次失败发生在 `health.streakWindowMinutes`（默认 60 分钟）以内**——一次出口抖动/节点故障不会把站点按住整个窗口；
+- 连续失败 `>= health.failureStreak`（默认 2），**且最后一次失败发生在 `health.streakWindowMinutes`（默认 60 分钟）以内**——一次出口抖动/节点故障不会把站点按住整个窗口；
 - 绝对 TTFT 长尾健康信号：最近至少 `health.slowTtftMinSamples`（默认 5）个**真实 TTFT 样本**里，连续 slow evidence `>= health.slowTtftStreak`（默认 2），且 TTFT `>= health.slowTtftMs`（默认 60000ms）。只用真实 TTFT，不用总耗时 `ms` 代替；正常长生成（TTFT 正常、总时延长）不惩罚。可配置 `slowTtftMs` / `slowTtftMinSamples` / `slowTtftStreak`。
 
 解除降级（任一）：
 
-- 连续成功 `>= health.recoverySuccesses`（默认 3）——证明已经恢复，不用等旧失败滑出窗口；
+- 连续成功 `>= health.recoverySuccesses`（默认 3）——只计独立初始选择；任一新的可信上游失败会重置恢复 streak，sticky follow-up 与 failover fallback 的成功不计入；
 - 旧失败随时间滑出 `windowHours` 窗口；
 - 慢 TTFT 信号消失（最近的连续真实 TTFT 不再慢且没有长取消弱证据）；慢信号期间即使窗口成功率好也保持降级，权重为 `restingWeight`（默认 4）。
 
@@ -188,7 +188,8 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
 
 - 额度有两个来源，合并去重：① `newapi-checkin/state.json` 的 `tempQuota`（非 nativeProvider 站）；② 网关 `quotas.json` 的「临时额度」窗口（igrok 这类 nativeProvider 站——newapi-checkin 的轮询跳过它们，但网关轮询 per-site usage 把额度写进了 quotas.json）。也可在 `expiring.manual` 手写。
 - 24h 内到期 → 只做有限权重加成（最多 1.2 倍）。
-- 只有显式开启 `hardPriority` 时，2h 内到期才切 `routing=order` 置顶。默认关闭，防止单站集中消耗。
+- 默认 `priorityShare=0.2`：进入 `hardHours`（默认 2h）且有可信成本、未耗尽的额度，只有健康且可用的成员才在权重路径获得至少 20% 的组内权重份额；低于一次调用成本、degraded/probing/unavailable 的成员不升级。若健康成员权重 floor 使目标份额不可达，state 会记录 `expiringLimited`，不会突破健康 floor。
+- 只有显式开启 `hardPriority` 时，硬窗口内且已确认健康、可用、未耗尽的成员才可切 `routing=order` 置顶；失败/新站/恢复站不会绕过探针门槛。默认关闭。
 - **额度不够一次调用就暂停路由（供应商保持启用）**：per-provider 阈值 = 该站近期单次调用成本（`(in + out + cache_read×0.1 + cache_write×1.25) × 倍率 / 500000`，下限 $0.02），临时额度 `available` 低于它时对 `quotas.json` 的 nativeProvider 站执行 `magpie provider models <pid> none`（magpie 原生的 Select none；供应商列表上显示「仅看用量」）。**不关供应商**：卡片照常启用、余额与用量照常刷新，但它的所有模型不算 served —— 不列出、不进任何路由组/回退、也不被 `provider/model` 直连命中，所以不再发请求、不扣永久额度。暂停记录含暂停前的模型选择与 `edited`，记在 `state.tempQuotaPaused`，命令成功后立即落盘。
   - 恢复时按暂停前记下的模型选择还原（`all` / `best` / `free` / 原来的命名列表）；条件是读到新鲜的「临时额度」读数 `>= 暂停前算出的阈值`。已有暂停在有效 `magpie groups` 清单后优先检查，不等待日志/倍率读取；恢复只需自身辅助命令预算，不占用组读写预留。剩余预算连恢复命令本身都不够时仍会 defer 并保留记录。provider 一直启用，usage 卡照常刷新（约每分钟），不需要定时唤醒。
   - 只接管本插件自己按成「仅看用量」的 provider：人工把模型选回来（`noModels` 不再是 true）或被人工 off → 放弃接管并清账（不看 `edited`，别的操作顺手保存 provider 不会让站永远停在仅看用量）；人工 off、人工 Select none 的站不接管；provider 自带 `match` 图案的站不接管（magpie 存盘时会清掉 NoModels，Select none 对它不生效，只记一次跳过原因）；`providers.json` 读不到时整轮跳过、不清记录；newapi-checkin 自己管的 tempQuota 站不碰。`stopRouting: false`（或 `stopUsd: 0`）关闭暂停路由并还原本插件暂停的站。还原保存的模型列表时，含 `+/-` 开头或 `none/best/free/all` 关键字的走 `provider set models=a,b`，避开 `provider models` 的增删/关键字语义。旧版 `state.tempQuotaOff` 仅当 `edited` 一致时 `provider on`，否则放弃接管。
@@ -217,10 +218,11 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
   "lowBalanceUsd": 1,       // 低于此值只封顶权重
   "lowBalanceRunwayDays": 2, // credits 账户 runway 低于此值只封顶权重
   "creditFloor": 0,         // credits 剩余不高于此值直接算低余额
-  "warmupSuccesses": 3,     // 成功证据不足时限制最高权重
+  "warmupSuccesses": 3,     // 需要这么多次独立成功才转健康
   "warmupMaxRatio": 2,
+  "exploration": { "enabled": true, "minShare": 0.1, "minChoices": 3 }, // 未完成独立初选的 probe cohort 目标份额
   "health": {
-    "minSamples": 5, "minSuccessRate": 0.75, "failureStreak": 3, "streakWindowMinutes": 60,
+    "minSamples": 5, "minSuccessRate": 0.75, "failureStreak": 2, "streakWindowMinutes": 60,
     "recoverySuccesses": 3, "probeBackoffBaseMinutes": 5, "probeBackoffCapMinutes": 60,
     "slowTtftMs": 60000,        // 绝对 TTFT 长尾阈值 ms（不能用总 ms 代替）
     "slowTtftMinSamples": 5,    // 至少这么多个真实 TTFT 样本
@@ -229,10 +231,10 @@ checkin 不再改任何组的 routing/顺序，route-tuner 也不再躲着它的
   },
   "gamma": 0.6,             // 分数压缩指数，越小越平
   "hysteresis": 2,          // 权重抖动小于它就重写
-  "stays": "turn",          // turn 一轮一换 / session 整段会话不换 / off 每次重选 / auto 缓存优先
+  "stays": "auto",          // 缓存仍热时跨用户轮次保持；冷却/份额/故障时重新选择
   "exponents": { "quality": 1, "balance": 1, "price": 1 },
   "balanceRefUsd": 20,
-  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 2, "minUsd": 0.3, "stopUsd": 0.3, "hardPriority": false, "stopRouting": true, "manual": [] },
+  "expiring": { "hardHours": 2, "boostHours": 24, "boost": 2, "minUsd": 0.3, "stopUsd": 0.3, "priorityShare": 0.2, "hardPriority": false, "stopRouting": true, "manual": [] },
   "skipProviders": [],
   "onlyGroups": [],
   "pruneStale": true,               // 摘除上游已下线的自动组成员（见上）
@@ -330,7 +332,7 @@ USD 余额仅接受一小时内有明确 USD 单位的读数；credits 余额也
 
 ## 代价：缓存
 
-`stays=turn` 下一轮换 provider 就是一次全量 prompt cache miss；它让每轮仍有机会重新分配。`stays=session` 会把整段会话钉在一个站，可能加剧余额消耗集中，只适合明确优先缓存的组。
+默认 `stays=auto` 会让 Magpie 在缓存仍值得复用时跨用户轮次保持成员，并在缓存变冷、上游 rest 或权重份额需要平衡时释放亲和；它不是永久 session pin。`stays=turn` 会在用户新 turn 重新选择，可能造成全量 prompt cache miss；`stays=session` 会把整段会话钉在一个站，可能加剧额度集中，需按组显式配置。
 
 ## 停用
 

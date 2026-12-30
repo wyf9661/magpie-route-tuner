@@ -140,6 +140,16 @@ const tailStreak = (events, since, ok = true) => {
   }
   return streak;
 };
+const independentTailStreak = (events, since = null) => {
+  if (!Array.isArray(events)) return 0;
+  let streak = 0;
+  for (const event of events) {
+    if (since != null && Number(event?.t) < since) continue;
+    if (event?.ok === false) streak = 0;
+    else if (event?.ok === true && event?.independent !== false) streak++;
+  }
+  return streak;
+};
 const recentFailureBurst = (events, now, windowMs, threshold) => {
   if (!Array.isArray(events)) return false;
   let streak = 0;
@@ -159,8 +169,13 @@ const positiveInteger = (value, fallback) => {
 
 export function scoreGroup(group, {usage, balances, credits, rates, expiring, cfg, shares, now = Date.now(), recoverySince = null, availability = null}) {
   const minSamples = cfg.metrics?.minSamples ?? 5;
-  const health = {minSamples:5,minSuccessRate:0.75,failureStreak:3,streakWindowMinutes:60,recoverySuccesses:3,slowTtftMs:60000,slowTtftMinSamples:5,slowTtftStreak:2,slowCancelMs:60000,...cfg.health};
-  const failureStreak = positiveInteger(health.failureStreak, 3);
+  const health = {minSamples:5,minSuccessRate:0.75,failureStreak:2,streakWindowMinutes:60,recoverySuccesses:3,slowTtftMs:60000,slowTtftMinSamples:5,slowTtftStreak:2,slowCancelMs:60000,...cfg.health};
+  const exploration = {
+    enabled: cfg.exploration?.enabled !== false,
+    minShare: clamp(finiteHealth(cfg.exploration?.minShare, 0.1), 0, 0.5),
+    minChoices: positiveInteger(cfg.exploration?.minChoices, Number(cfg.warmupSuccesses ?? 3) || 3),
+  };
+  const failureStreak = positiveInteger(health.failureStreak, 2);
   const slowTtftMs = Math.max(1, finiteHealth(health.slowTtftMs, 60000));
   const slowTtftMinSamples = Math.max(1, Math.floor(finiteHealth(health.slowTtftMinSamples, 5)));
   const slowTtftStreakNeeded = Math.max(1, Math.floor(finiteHealth(health.slowTtftStreak, 2)));
@@ -181,15 +196,36 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       ? availInfo.available : !group.unavailable?.has(member);
     const successStreak = Math.max(0, Number(s.successStreak ?? 0));
     const lastFailureAt = Number.isFinite(Number(s.lastFailureAt)) && Number(s.lastFailureAt) > 0 ? Number(s.lastFailureAt) : null;
-    // Recovery cutoff: only reliability observations after this moment count
-    // towards the three consecutive successes needed after a restore.
+    // Recovery/probing evidence is deliberately narrower than reliability:
+    // sticky follow-up turns and failover hand-offs are real health evidence,
+    // but they are not independent opportunities to promote a new member.
+    const calls = Math.max(0, Number(s.calls ?? 0));
+    const okCount = Math.max(0, Number(s.okCount ?? 0));
+    const independentEvents = Array.isArray(s.independentEvents)
+      ? s.independentEvents
+      : (Array.isArray(s.events) ? s.events : []);
+    const independentCalls = Math.max(0, Number.isFinite(Number(s.independentCalls))
+      ? Number(s.independentCalls) : calls);
+    const independentOkCount = Math.max(0, Number.isFinite(Number(s.independentOkCount))
+      ? Number(s.independentOkCount) : okCount);
+    const independentSuccessStreak = Math.max(0, Number.isFinite(Number(s.independentSuccessStreak))
+      ? Number(s.independentSuccessStreak) : successStreak);
+    const independentFailures = Math.max(0, Number.isFinite(Number(s.independentFailures))
+      ? Number(s.independentFailures) : Number(s.failures ?? 0));
+    // Recovery cutoff: only independent observations after this moment count
+    // towards the consecutive successes needed after a restore.
     const recRaw = recoverySince instanceof Map ? recoverySince.get(member) : recoverySince?.[member];
     const rec = recRaw && typeof recRaw === 'object' ? recRaw : { since: recRaw, kind: 'recovered' };
     const sinceMs = Number.isFinite(Number(rec.since)) ? Number(rec.since) : null;
     const events = Array.isArray(s.events) ? s.events : null;
+    const recoveryIndependentEvents = sinceMs != null
+      ? independentEvents.filter(e => Number(e?.t) >= sinceMs)
+      : independentEvents;
+    const recoveryCalls = recoveryIndependentEvents.length;
+    const recoveryIndependentSuccesses = recoveryIndependentEvents.filter(e => e?.ok === true).length;
     const recoverySuccessStreak = sinceMs != null
-      ? (Number.isFinite(Number(s.recoverySuccessStreak)) ? Number(s.recoverySuccessStreak) : tailStreak(events, sinceMs, true))
-      : successStreak;
+      ? independentTailStreak(events ?? recoveryIndependentEvents, sinceMs)
+      : independentSuccessStreak;
     const recoveryFailing = sinceMs != null && events
       && tailStreak(events, sinceMs, false) >= failureStreak;
     // A failure burst older than streakWindowMinutes is stale evidence: the
@@ -207,9 +243,9 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
     // Consecutive successes prove the site is back without waiting for the
     // old failures to age out; after an availability restore only post-restore
     // successes can prove it.
-    const recovered = (sinceMs != null ? recoverySuccessStreak : successStreak) >= recoverySuccesses;
-    const pendingRecoverySuccess = sinceMs == null && s.calls < health.minSamples && s.successStreak > 0 &&
-      recentFailureBurst(events, now, streakWindowMs, failureStreak);
+    const recovered = recoverySuccessStreak >= recoverySuccesses;
+    const pendingRecoverySuccess = sinceMs == null && !recovered
+      && recentFailureBurst(events, now, streakWindowMs, failureStreak);
     const degradedByRate = (failing || pendingRecoverySuccess) && !recovered;
     const samples = s.samples ?? [];
     let ttftSamples = 0, slowTtftStreak = 0;
@@ -240,22 +276,27 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       if (degradedByRate) { state = 'degraded'; reason = failureKind ? `degraded:${failureKind}` : 'degraded:recovery-failure'; }
       else { state = 'recovering'; reason = 'recovering:availability'; }
     } else if (degradedByRate) {
-      if (successStreak > 0) { state = 'recovering'; reason = 'recovering:success-streak'; }
+      if (recoverySuccessStreak > 0) { state = 'recovering'; reason = 'recovering:success-streak'; }
       else { state = 'degraded'; reason = failureKind ? `degraded:${failureKind}` : (failingRate && s.calls > 0 ? 'degraded:health' : 'degraded:failure-streak'); }
     } else if (failingRate) {
       // Recovered by success streak and healthy again.
       state = 'healthy'; reason = 'healthy';
-    } else if (s.okCount < warmupSuccesses) {
-      if (Number(s.calls ?? 0) > Number(s.okCount ?? 0)) { state = 'recovering'; reason = 'recovering:low-success'; }
-      else { state = 'probing'; reason = s.calls === 0 ? 'probing:no-calls' : 'probing:ramp'; }
+    } else if (independentOkCount < warmupSuccesses) {
+      if (independentCalls > independentOkCount) { state = 'recovering'; reason = 'recovering:low-success'; }
+      else { state = 'probing'; reason = independentCalls === 0 ? 'probing:no-calls' : 'probing:ramp'; }
     } else {
       state = 'healthy'; reason = 'healthy';
     }
     const degraded = state === 'degraded';
     const evidence = {
-      calls: Math.max(0, Number(s.calls ?? 0)),
-      successes: Math.max(0, Number(s.okCount ?? 0)),
-      successStreak,
+      calls,
+      successes: okCount,
+      independentCalls,
+      independentSuccesses: independentOkCount,
+      independentFailures,
+      independentSuccessStreak,
+      recoveryCalls,
+      recoverySuccesses: recoveryIndependentSuccesses,
       recoverySuccessStreak,
       failures: Math.max(0, Number(s.failures ?? 0)),
       lastFailureAt,
@@ -269,7 +310,10 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       slowTtftMs,
       slowTtft,
     };
-    return {member,pid,n:s.n,ok:s.ok,calls:s.calls,okCount:s.okCount,samples,available,state,reason,evidence,degraded,degradedByRate,slowTtft,successStreak,recoverySuccessStreak,lastFailureAt,failures:Math.max(0,Number(s.failures??0)),balance:balances.get(pid)??null,credit,rate:rates.get(pid)??1};
+    return {member,pid,n:s.n,ok:s.ok,calls,okCount,independentCalls,independentOkCount,independentFailures,
+      independentSuccessStreak,recoveryCalls,recoveryIndependentSuccesses,samples,available,state,reason,evidence,
+      degraded,degradedByRate,slowTtft,successStreak,recoverySuccessStreak,lastFailureAt,
+      failures:Math.max(0,Number(s.failures??0)),balance:balances.get(pid)??null,credit,rate:rates.get(pid)??1};
   });
   // A small group prior keeps one lucky first success from jumping over mature members.
   const priorN = rows.reduce((n, r) => n + Math.max(0, Number(r.n) || 0), 0);
@@ -365,7 +409,7 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       r.resting = true;
       const steps = r.evidence.recoverySince != null
         ? Math.min(r.recoverySuccessStreak ?? 0, warmupSuccesses)
-        : Math.min(r.okCount ?? 0, warmupSuccesses);
+        : Math.min(r.independentOkCount ?? 0, warmupSuccesses);
       r.weight = rampWeight(probeWeight, minWeight, steps, warmupSuccesses);
     } else if (r.state === 'recovering') {
       r.resting = true;
@@ -373,14 +417,14 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
       const base = availabilityRecovery ? probeWeight : restingWeight;
       const steps = availabilityRecovery
         ? Math.min(r.recoverySuccessStreak ?? 0, recoverySuccesses)
-        : Math.min(r.successStreak ?? 0, recoverySuccesses);
+        : Math.min(r.independentSuccessStreak ?? 0, recoverySuccesses);
       r.weight = rampWeight(base, minWeight, steps, recoverySuccesses);
     } else if (r.state === 'degraded') {
       r.resting = true;
       if (r.slowTtft && !r.degradedByRate) {
         r.weight = restingWeight;
       } else {
-        const steps = Math.min(r.successStreak ?? 0, recoverySuccesses);
+        const steps = Math.min(r.independentSuccessStreak ?? 0, recoverySuccesses);
         r.weight = rampWeight(restingWeight, minWeight, steps, recoverySuccesses);
         // Mirror magpie's own rest (1min, longer on repeats): a degraded site
         // with no success since its last failure only gets weight 1 until an
@@ -426,10 +470,56 @@ export function scoreGroup(group, {usage, balances, credits, rates, expiring, cf
   // to convert one lucky success into a fully warmed member.
   for (const r of rows) {
     if (r.quotaCapped) r.weight = Math.min(r.weight, r.baseWeight);
-    if (r.okCount > 0 && r.okCount < warmupSuccesses) {
+    if (r.independentOkCount > 0 && r.independentOkCount < warmupSuccesses) {
       r.weight = Math.min(r.weight, Math.round(minWeight * warmupMaxRatio));
     }
   }
+
+  // Give new/recovered members a bounded share of natural independent
+  // selections, and healthy expiring-quota members a bounded share before
+  // expiry. Both are weight caps only: they never promote an unhealthy member
+  // and never lower another healthy member below minWeight.
+  const capHealthyCompetition = (targets, competitors, minShare, marker) => {
+    if (!targets.length || !competitors.length || minShare <= 0) return;
+    const targetSet = new Set(targets), competitorSet = new Set(competitors);
+    const targetMass = targets.reduce((sum, r) => sum + Math.max(1, r.weight), 0);
+    // Include every other routed member: unavailable weight=1 is not a hard
+    // exclusion in Magpie and must remain in the denominator.
+    const fixedMass = rows.filter(r => !targetSet.has(r) && !competitorSet.has(r))
+      .reduce((sum, r) => sum + Math.max(1, r.weight), 0);
+    const floorMass = competitors.length * minWeight;
+    const maxCompetitorMass = targetMass * (1 - minShare) / minShare - fixedMass;
+    if (maxCompetitorMass < floorMass) {
+      for (const r of targets) r[`${marker}Limited`] = true;
+      return;
+    }
+    const current = competitors.reduce((sum, r) => sum + Math.max(1, r.weight), 0);
+    if (current <= maxCompetitorMass) return;
+    const extra = Math.max(0, current - floorMass);
+    const keepExtra = Math.max(0, maxCompetitorMass - floorMass);
+    const scale = extra > 0 ? keepExtra / extra : 0;
+    for (const r of competitors) {
+      const extraWeight = Math.max(0, r.weight - minWeight);
+      r.weight = clamp(Math.floor(minWeight + extraWeight * scale), minWeight, r.weight);
+      r[`${marker}Capped`] = true;
+    }
+  };
+  if (exploration.enabled && exploration.minShare > 0) {
+    const pending = rows.filter(r => r.available
+      && (r.state === 'probing' || r.state === 'recovering')
+      && !r.quotaCapped
+      && (r.evidence.recoverySince != null ? r.recoveryCalls : r.independentCalls) < exploration.minChoices);
+    const healthyRows = rows.filter(r => r.available && r.state === 'healthy' && !r.quotaCapped);
+    capHealthyCompetition(pending, healthyRows, exploration.minShare, 'exploration');
+  }
+  const priorityShare = clamp(finiteHealth(cfg.expiring?.priorityShare, 0), 0, 0.5);
+  const expiringRows = rows.filter(r => r.available && r.state === 'healthy' && !r.quotaCapped
+    && (expiring ?? []).some(e => e.providerId === r.pid && e.costKnown !== false && !e.depleted
+      && e.expiresAt > now && e.usd >= cfg.expiring.minUsd
+      && e.expiresAt - now <= Number(cfg.expiring.hardHours ?? 2) * 3600000));
+  const otherHealthy = rows.filter(r => r.available && r.state === 'healthy' && !r.quotaCapped && !expiringRows.includes(r));
+  capHealthyCompetition(expiringRows, otherHealthy, priorityShare, 'expiring');
+  for (const r of rows) r.expiringPriority = expiringRows.includes(r);
   return rows;
 }
 const succFinite = x => Number.isFinite(x) ? clamp(x,0.005,1) : 0.5;

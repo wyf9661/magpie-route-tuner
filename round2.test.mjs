@@ -20,7 +20,7 @@ async function fixture(t, script, cfg = {}) {
   await mkdir(paths.base, { recursive: true });
   await mkdir(paths.routing, { recursive: true });
   await writeFile(paths.config, JSON.stringify({
-    enabled: true, pruneStale: false, addMissing: false,
+    enabled: true, pruneStale: false, addMissing: false, stays: 'turn',
     contexts: { writeBack: false }, ...cfg,
   }));
   await writeFile(paths.providers, JSON.stringify({ providers: [] }));

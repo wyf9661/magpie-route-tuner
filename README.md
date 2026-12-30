@@ -172,6 +172,8 @@ middleware 里造 session blacklist**。
 
 ## 目录不完整保护
 
+完整的站点恢复前置检查、错误作用域与自然流量验收步骤见 [`docs/site-recovery.md`](docs/site-recovery.md)。
+
 插件宿主重启后，插件提供的 provider 可能短暂缺席，`magpie groups` 读到的成员会变少，而 `group set` 会把这份短名单落盘。因此：
 
 - 宿主加载后首轮等 45s 再跑（不抢在 provider 就绪前算权重）；

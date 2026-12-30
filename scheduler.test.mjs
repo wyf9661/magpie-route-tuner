@@ -35,6 +35,7 @@ case "$1 $2" in
         if test "$5" = stays=auto; then : > weighted-auto; else : > weighted; fi ;;
       auto/conflict) : > conflicted ;;
       auto/mixed) : > mixed ;;
+      auto/shrink) : > shrink-written ;;
       auto/order-extra) : > ordered ;;
       auto/pending)
         if test -f stage1; then : > stage2; else : > stage1; fi ;;
@@ -43,6 +44,12 @@ case "$1 $2" in
   'group auto/exp'|'group auto/cold'|'group auto/4')
     printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 2\n       2 b/m  B · weight 2\n' ;;
   'group auto/rate') printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 2\n       2 b/m  B · weight 2\n' ;;
+  'group auto/shrink')
+    if test -f shrink-written; then
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 2\\n       2 c/m  C · weight 2\\n'
+    else
+      printf 'routing weight\\nstays turn\\nmodels 1 a/m  A · weight 8\\n       2 c/m  C · weight 8\\n'
+    fi ;;
   'group auto/slowpending')
     sleep 0.3
     printf 'routing weight\nstays turn\nmodels 1 a/m  A · weight 8\n       2 b/m  B · weight 8\n' ;;
@@ -175,6 +182,20 @@ test('a stale applied after an unrecorded write is adopted without rewriting', a
   assert.equal(report.unchanged, 1);
   assert.doesNotMatch(await calls(), /group set auto\/conflict/);
   assert.deepEqual(state.applied['auto/conflict'].weights, { 'a/m': 2, 'b/m': 2 });
+});
+
+test('persistent shrink guard releases a member only after providers.json confirms deletion', async t => {
+  const { paths, calls } = await fixture(t, ['Shrink  auto/shrink  weight · stays turn a/m · c/m']);
+  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'a' }, { id: 'b' }, { id: 'c' }], deleted: [] }));
+  const state = { applied: { 'auto/shrink': { routing: 'weight', stays: 'turn', at: new Date(Date.now() - 5000).toISOString(), weights: { 'a/m': 8, 'b/m': 8, 'c/m': 8 } } } };
+  const first = await runOnce(paths, state);
+  assert.equal(first.skipReasons.incomplete, 1);
+  assert.doesNotMatch(await calls(), /group set auto\/shrink/);
+  await writeFile(paths.providers, JSON.stringify({ providers: [{ id: 'a' }, { id: 'c' }],
+    deleted: [{ id: 'b', at: new Date().toISOString() }] }));
+  const second = await runOnce(paths, state);
+  assert.equal(second.failures.length, 0, JSON.stringify({ second, commands: await calls(), applied: state.applied['auto/shrink'] }));
+  assert.match(await calls(), /group set auto\/shrink routing=weight stays=turn/);
 });
 
 test('hard priority orders the live full member list and reads back', async t => {

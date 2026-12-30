@@ -240,13 +240,24 @@ test('usageStats tracks the trailing success streak and the last failure time',(
  assert.equal(st.failures,0);
  assert.ok(st.lastFailureAt>0);
 });
-test('a group that suddenly lost a weighted member is held back one round',()=>{
- const g=__test.shrinkGuard({'a/m':8,'b/m':8},['a/m'],null);
- assert.equal(g.skip,true);
- assert.equal(g.watch,'b/m');
- const again=__test.shrinkGuard({'a/m':8,'b/m':8},['a/m'],g.watch);
- assert.equal(again.skip,false);
- assert.equal(again.watch,null);
+test('a group stays guarded across transient member gaps and releases only after a confirmed deletion',()=>{
+ const prev={'a/m':8,'b/m':8};
+ const appliedAt=new Date(Date.now()-10000).toISOString();
+ const noDeletion=__test.shrinkGuard(prev,['a/m'],null,new Map(),new Set(['a','b']),appliedAt);
+ assert.equal(noDeletion.skip,true);
+ assert.equal(noDeletion.watch,'b/m');
+ const stillMissing=__test.shrinkGuard(prev,['a/m'],noDeletion.watch,new Map(),new Set(['a','b']),appliedAt);
+ assert.equal(stillMissing.skip,true);
+ assert.equal(stillMissing.watch,'b/m');
+ const staleTombstone=new Map([['b',new Date(Date.parse(appliedAt)-1000).toISOString()]]);
+ assert.equal(__test.shrinkGuard(prev,['a/m'],stillMissing.watch,staleTombstone,new Set(['a']),appliedAt).skip,true);
+ const confirmedDeletion=new Map([['b',new Date().toISOString()]]);
+ const genuinelyDeleted=__test.shrinkGuard(prev,['a/m'],stillMissing.watch,confirmedDeletion,new Set(['a']),appliedAt);
+ assert.equal(genuinelyDeleted.skip,false);
+ assert.equal(genuinelyDeleted.watch,null);
+ const returned=__test.shrinkGuard(prev,['a/m'],stillMissing.watch,confirmedDeletion,new Set(['a','b']),appliedAt);
+ assert.equal(returned.skip,true);
+ assert.equal(returned.watch,'b/m');
 });
 test('a group whose members are all present is not held back',()=>{
  const g=__test.shrinkGuard({'a/m':8},['a/m','b/m'],null);

@@ -493,17 +493,28 @@ const sameWeights = (a, b, tol = 0, floor = 0) => {
   });
 };
 
-// A plugin host restart can briefly hide the providers a plugin signs in to.
-// `magpie group set` then persists the shorter member list it read (members
-// of missing providers are left out), so a group that suddenly lost a member
-// it had weights for is held back one round: a transient gap is gone by the
-// next round, a real removal is still there and goes through then.
-function shrinkGuard(prevWeights, members, watch) {
+// A plugin host restart can briefly hide providers a plugin signs in to.
+// `magpie group set` persists the shorter member list it reads, so don't
+// release the guard just because the same member is missing on a second tick.
+// Only a deletion audit entry with the provider absent from the current
+// catalog proves that the member was intentionally removed.
+function shrinkGuard(prevWeights, members, watch, deletedAtById = null, catalogIds = null, appliedAt = null) {
   const list = Array.isArray(members) ? members : [];
   const missing = Object.keys(prevWeights ?? {}).filter((m) => !list.includes(m));
   if (!missing.length) return { skip: false, missing, watch: null };
+  const deletedAt = deletedAtById instanceof Map ? deletedAtById : new Map(Object.entries(deletedAtById ?? {}));
+  const catalog = catalogIds instanceof Set ? catalogIds : new Set(catalogIds ?? []);
+  const lastApplied = Date.parse(appliedAt ?? "");
+  const transient = missing.filter((member) => {
+    const pid = member.split("/")[0];
+    const deleted = Date.parse(deletedAt.get(pid) ?? "");
+    // providers.json.deleted is append-only and keeps old tombstones after a
+    // provider is re-added. Only a deletion newer than this group's last
+    // verified membership write can prove that this particular loss is real.
+    return catalog.has(pid) || !Number.isFinite(lastApplied) || !Number.isFinite(deleted) || deleted <= lastApplied;
+  });
+  if (!transient.length) return { skip: false, missing, watch: null };
   const key = [...missing].sort().join(",");
-  if (watch === key) return { skip: false, missing, watch: null };
   return { skip: true, missing, watch: key };
 }
 
@@ -2294,6 +2305,15 @@ async function runOnce(paths, state, options = {}) {
     log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
   }
   const providersDoc = await readJson(paths.providers, null);
+  const deletedProviderAt = new Map();
+  for (const entry of Array.isArray(providersDoc?.deleted) ? providersDoc.deleted : []) {
+    const id = entry?.id;
+    const at = Date.parse(entry?.at ?? "");
+    if (!id || !Number.isFinite(at) || at > now) continue;
+    if (at > (Date.parse(deletedProviderAt.get(id) ?? "") || 0)) deletedProviderAt.set(id, new Date(at).toISOString());
+  }
+  const catalogProviderIds = new Set((Array.isArray(providersDoc?.providers) ? providersDoc.providers : [])
+    .map((provider) => provider?.id).filter(Boolean));
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
   const weightedRefs = new Set(groups.map((g) => g.cliId));
   const signals = attachRouteSignals(usageRows, routeRows, index, weightedRefs);
@@ -2491,9 +2511,14 @@ async function runOnce(paths, state, options = {}) {
     // 权重/顺序写入，不能把摘除/补入也挡掉——否则只剩 1 个成员的组每轮交替 skip，
     // addMissing 永远跑不到。pruneStale 自己会跳过不可用/清单缺失的 provider，安全。
     workingState.shrinkWatch ??= {};
-    const guard = shrinkGuard(workingState.applied?.[g.cliId]?.weights, g.members, workingState.shrinkWatch[g.cliId]);
+    const applied = workingState.applied?.[g.cliId];
+    const guard = shrinkGuard(applied?.weights, g.members, workingState.shrinkWatch[g.cliId],
+      deletedProviderAt, catalogProviderIds, applied?.at);
     if (guard.watch) workingState.shrinkWatch[g.cliId] = guard.watch;
     else delete workingState.shrinkWatch[g.cliId];
+    if (!guard.skip && guard.missing.length) {
+      for (const member of guard.missing) delete workingState.applied?.[g.cliId]?.weights?.[member];
+    }
     if (guard.skip) {
       log(`${g.cliId}: 成员目录不完整（缺 ${guard.missing.join(",")}），本轮先不写`);
       if (schedulerActive) markChecked(g.cliId);

@@ -1,14 +1,14 @@
 {
   "name": "magpie-route-tuner",
-  "version": "1.16.0",
+  "version": "1.16.1",
   "type": "module",
   "magpie": {
     "name": "路由调优",
     "hooks": "./tuner.hooks.js",
     "gateway": "./tuner.gateway.js",
     "summary": {
-      "zh": "按质量、余额、价格与健康证据给自动组算权重，默认使用缓存感知的 auto 亲和；新站/恢复站获得有限自然试用，临期额度仅在健康与可用性门槛内优先。也从真实 400 学习上下文极限并发送前压 max_tokens。不转发请求、不改 Magpie 源码。",
-      "en": "Scores automatic routing groups by quality, balance, price and health evidence; uses cache-aware auto affinity by default, bounded natural exploration for new/recovered members, and health-gated near-expiry quota priority. Learns real context limits from 400s and clamps max_tokens before sending. No proxying or Magpie source changes."
+      "zh": "按质量、余额、价格与健康证据给自动组算权重，默认使用缓存感知的 auto 亲和；新站/恢复站获得有限自然试用，临期额度仅在健康与可用性门槛内优先。成员目录暂时缺失时，只有确认删除后才会解除组写入保护。也学习真实 400 上下文极限并发送前压 max_tokens。不转发请求、不改 Magpie 源码。",
+      "en": "Scores automatic routing groups by quality, balance, price and health evidence; uses cache-aware auto affinity, bounded natural exploration and health-gated near-expiry quota priority. Keeps group writes guarded across transient member-catalog gaps until deletion is confirmed. Learns real context limits from 400s and clamps max_tokens before sending. No proxying or Magpie source changes."
     }
   },
   "license": "MIT",

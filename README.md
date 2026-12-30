@@ -175,7 +175,7 @@ middleware 里造 session blacklist**。
 插件宿主重启后，插件提供的 provider 可能短暂缺席，`magpie groups` 读到的成员会变少，而 `group set` 会把这份短名单落盘。因此：
 
 - 宿主加载后首轮等 45s 再跑（不抢在 provider 就绪前算权重）；
-- 某组突然少了上次应用过权重的成员时，本轮先不写（记在 `state.json` 的 `shrinkWatch`），下一轮还在才当真删除。
+- 某组突然少了上次应用过权重的成员时，只要 `providers.json` 没有**晚于该组最后一次已验证写入**的删除审计、或该 provider 已重新出现在当前目录，就持续阻止权重写入（记在 `state.json` 的 `shrinkWatch`）。`deleted` 是追加历史，旧 tombstone 不会被误当成后来发生的删除。连续多个 tick 的短暂缺席会继续拦；仅新鲜删除记录且 provider 仍不在目录时释放 guard，并同步清掉该成员的旧 applied 权重。
 
 ## 和 newapi-checkin 的分工
 

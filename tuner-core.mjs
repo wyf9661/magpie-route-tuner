@@ -1756,7 +1756,9 @@ function restoreModelSelectionArgs(pid, saved = {}) {
 // 308 次）。所以 pluginLeft 里有它就无限期保留；纯缺失也要连续这么多轮才清，清必留日志。
 const TEMP_QUOTA_MISSING_LIMIT = 12;
 
-async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders, budget = null) {
+async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownProviders, budget = null, options = {}) {
+  const resumeOnly = options.resumeOnly === true;
+  const handledResumes = options.handledResumes ?? new Set();
   const skip = new Set(cfg.skipProviders ?? []);
   const accounts = await readJson(paths.accounts, null);
   const checkinManaged = new Set((accounts?.accounts ?? [])
@@ -1789,10 +1791,13 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
   state.tempQuotaPaused ??= {};
   state.tempQuotaSkipped ??= {};
   const result = { paused: [], resumed: [], deferred: 0 };
-  const canAux = () => !budget || budget.canSpendMs(
+  // Existing quota pauses must recover before spending the headroom reserved for group work.
+  const canAux = (reserveGroupWrites = true) => !budget || budget.canSpendMs(
     Math.max(1, finite(cfg.scheduler?.rateReadEstimateMs, 10000)),
     1,
-    Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3)),
+    reserveGroupWrites
+      ? Math.max(0, finite(cfg.scheduler?.groupReadEstimateMs, 20000)) * Math.max(1, finite(cfg.scheduler?.groupWriteReserveCount, 3))
+      : 0,
   );
   // providers.json 读不到（被非原子写/临时缺失）时既不能把记录当成「provider 已删除」
   // 清账，也不该发暂停/恢复命令：整轮等下一次。
@@ -1811,7 +1816,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
   // 旧版（曾用 magpie provider off --for 停调）的 state.tempQuotaOff：只有记录里的
   // edited 与当前一致（确认当时是插件关的、之后没人动过）才放回启用；缺 edited 或对
   // 不上就放弃接管，不覆盖人工 off；命令失败保留记录。
-  if (state.tempQuotaOff && typeof state.tempQuotaOff === "object") {
+  if (!resumeOnly && state.tempQuotaOff && typeof state.tempQuotaOff === "object") {
     for (const pid of Object.keys(state.tempQuotaOff)) {
       const rec = state.tempQuotaOff[pid] ?? {};
       delete state.tempQuotaOff[pid];
@@ -1850,7 +1855,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     const quotas = await readJson(paths.quotas, null);
     return tempQuotaReadings(quotas).get(pid)?.parsed ?? null;
   };
-  if (enabled) {
+  if (!resumeOnly && enabled) {
     for (const e of expiring ?? []) {
       const pid = e.providerId;
       if (!pid || !e.tempQuota || e.manual || skip.has(pid) || checkinManaged.has(pid)) continue;
@@ -1862,7 +1867,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       // selection instead of being paused broadly.
       if (e.costKnown === false) continue;
       if (!(Number.isFinite(e.available) && e.available < threshold)) continue;
-      if (state.tempQuotaPaused[pid]) continue;
+      if (state.tempQuotaPaused[pid] || handledResumes.has(pid)) continue;
       const cur = providerOf(pid);
       // 记录不在不等于站不在：插件 provider 没选过模型就不留记录，但它在组里照常被路由
       // （igrok 重装后就是这样）。组里有它就能按，按完 magpie 会为它写一条 picks 记录。
@@ -1919,9 +1924,12 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     await persist();
   }
   for (const pid of Object.keys(state.tempQuotaPaused)) {
-    if (result.paused.includes(pid)) continue; // 本轮刚暂停的不在同一轮里又还原
+    if (result.paused.includes(pid) || handledResumes.has(pid)) continue;
     const recorded = state.tempQuotaPaused[pid] ?? {};
     const cur = providerOf(pid);
+    // The priority pass only handles an owned, visible pause with a known cost.
+    // Missing records, manual changes and unknown costs stay in the full pass.
+    if (resumeOnly && (!cur || cur.off === true || cur.noModels !== true || recorded.costUnknown)) continue;
     // provider 记录暂时不在 providers.json 里，不代表站没了：插件卸载/改名时 magpie 会把
     // 只有 picks 的记录收进 pluginLeft（认不回来就一直躺着），重装后又以「全模型」重新
     // 出现。旧版在这里一轮看不到就清账，暂停就这么丢了（2026-12-24 igrok）。现在：
@@ -2032,8 +2040,11 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
       if (!(Number.isFinite(parsed.available) && parsed.available >= threshold)) continue;
       why = `临时额度 $${parsed.available} 已恢复`;
     }
+    handledResumes.add(pid);
     if (cfg.dryRun) { result.resumed.push(pid); log(`[dry-run] ${why}：还原 ${pid} 的模型选择`); continue; }
-    if (!canAux()) { result.deferred++; continue; }
+    // A verified recovery is higher priority than group tuning: do not let the
+    // same reserved group headroom defer it again on every tick.
+    if (!canAux(false)) { result.deferred++; continue; }
     const restored = restoreModelSelectionArgs(pid, recorded.saved ?? {});
     if (restored.error) {
       if (recorded.restoreError !== restored.error) {
@@ -2219,6 +2230,16 @@ async function runOnce(paths, state, options = {}) {
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
+  // Run the census before log/rate work so an owned quota pause can recover
+  // from a fresh tick budget. New pauses still wait for the full evidence pass.
+  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
+  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
+  const handledResumes = new Set();
+  const priorityQuota = groups.length && Object.keys(workingState.tempQuotaPaused ?? {}).length
+    ? await reconcileTempQuotaPause(paths, cfg, workingState, [], log, groupProviders, budget,
+      { resumeOnly: true, handledResumes })
+    : { deferred: 0 };
+
   let now = Date.now();
   let usageRows = [], routeRows = [];
   let logFailure = null;
@@ -2228,8 +2249,6 @@ async function runOnce(paths, state, options = {}) {
     logFailure = err;
     log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
   }
-  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
-  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
   const providersDoc = await readJson(paths.providers, null);
   const index = buildProviderIndex(providersDoc, usageRows, groupProviders);
   const weightedRefs = new Set(groups.map((g) => g.cliId));
@@ -2280,9 +2299,11 @@ async function runOnce(paths, state, options = {}) {
       if (Number.isFinite(e.available)) e.depleted = stopUsdCfg > 0 && e.available < e.stopUsd;
     }
   }
-  const quotaResult = await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders, budget);
-  if (quotaResult.deferred) log(`temp quota: budget deferred ${quotaResult.deferred} transitions`);
-  const quotaBudgetBlocked = quotaResult.deferred > 0;
+  const quotaResult = await reconcileTempQuotaPause(paths, cfg, workingState, expiring, log, groupProviders, budget,
+    { handledResumes });
+  const quotaDeferred = priorityQuota.deferred + quotaResult.deferred;
+  if (quotaDeferred) log(`temp quota: budget deferred ${quotaDeferred} transitions`);
+  const quotaBudgetBlocked = quotaDeferred > 0;
 
   workingState.applied ??= {};
   workingState.overrides ??= {};

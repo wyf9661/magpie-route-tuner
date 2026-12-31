@@ -262,6 +262,21 @@ test('resume-only recovery never overwrites manual model selection or off state'
   });
 });
 
+test('resume-only clears a costUnknown pause when provider was already restored before census', async t => {
+  const fx = await fixture(t, {
+    groups: 'failure',
+    providers: [{ id: 'igrok', models: ['manual'], edited: 'manual' }, { id: 'b' }],
+    state: { tempQuotaPaused: { igrok: { ...pause(), costUnknown: true } } },
+    quotas: null,
+  });
+  await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
+  assert.deepEqual(fx.state.tempQuotaPaused, {});
+  assert.deepEqual(restores(fx.calls()), []);
+  const provider = (await providerDoc(fx.paths)).providers[0];
+  assert.equal(provider.noModels, undefined);
+  assert.deepEqual(provider.models, ['manual']);
+});
+
 test('resume-only preserves an unrecovered missing-provider pause before census', async t => {
   const fx = await fixture(t, {
     groups: 'failure',

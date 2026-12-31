@@ -1985,7 +1985,7 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     // The priority pass only handles an owned, visible pause with a known cost.
     // Missing records and unknown costs stay in the full pass; an already-restored
     // provider's stale record may be cleared without changing its selection.
-    if (resumeOnly && (!cur || cur.off === true || recorded.costUnknown)) continue;
+    if (resumeOnly && (!cur || cur.off === true || cur.noModels === true && recorded.costUnknown)) continue;
     // provider 记录暂时不在 providers.json 里，不代表站没了：插件卸载/改名时 magpie 会把
     // 只有 picks 的记录收进 pluginLeft（认不回来就一直躺着），重装后又以「全模型」重新
     // 出现。旧版在这里一轮看不到就清账，暂停就这么丢了（2026-12-24 igrok）。现在：

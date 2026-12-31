@@ -1,6 +1,6 @@
 {
   "name": "magpie-route-tuner",
-  "version": "1.16.3",
+  "version": "1.16.4",
   "type": "module",
   "magpie": {
     "name": "路由调优",

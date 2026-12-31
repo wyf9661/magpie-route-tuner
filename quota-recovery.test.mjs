@@ -249,16 +249,54 @@ test('resume-only recovery never overwrites manual model selection or off state'
     const original = structuredClone(fx.state.tempQuotaPaused);
     await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
     assert.deepEqual(restores(fx.calls()), []);
-    assert.deepEqual(fx.state.tempQuotaPaused, original);
     const provider = (await providerDoc(fx.paths)).providers[0];
     if (name === 'off') {
+      assert.deepEqual(fx.state.tempQuotaPaused, original);
       assert.equal(provider.off, true);
       assert.equal(provider.noModels, true);
     } else {
+      assert.deepEqual(fx.state.tempQuotaPaused, {});
       assert.equal(provider.noModels, undefined);
       assert.deepEqual(provider.models, ['manual']);
     }
   });
+});
+
+test('resume-only preserves an unrecovered missing-provider pause before census', async t => {
+  const fx = await fixture(t, {
+    groups: 'failure',
+    providers: [{ id: 'igrok', models: ['manual'], edited: 'manual' }, { id: 'b' }],
+    state: { tempQuotaPaused: { igrok: { ...pause(), missingRounds: 1 } } },
+    quotas: { 'igrok/user': quota('igrok', '$0.00') },
+  });
+  const original = structuredClone(fx.state.tempQuotaPaused);
+  await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
+  assert.deepEqual(fx.state.tempQuotaPaused, original);
+  assert.deepEqual(restores(fx.calls()), []);
+  const provider = (await providerDoc(fx.paths)).providers[0];
+  assert.equal(provider.noModels, undefined);
+  assert.deepEqual(provider.models, ['manual']);
+});
+
+test('resume-only clearing a restored pause prevents same-tick repause', async t => {
+  const fx = await fixture(t, {
+    providers: [{ id: 'igrok', models: ['manual'], edited: 'manual' }, { id: 'b' }],
+    state: { tempQuotaPaused: { igrok: pause() } },
+    quotas: { 'igrok/user': quota('igrok', '$0.00') },
+  });
+  const handledResumes = new Set();
+  const cfg = withDefaults(null);
+  await reconcileTempQuotaPause(fx.paths, cfg, fx.state, [], () => {}, [], undefined,
+    { resumeOnly: true, handledResumes });
+  assert.deepEqual(fx.state.tempQuotaPaused, {});
+  const expiring = [{ providerId: 'igrok', tempQuota: true, available: 0, costKnown: true, stopUsd: 0.1 }];
+  await reconcileTempQuotaPause(fx.paths, cfg, fx.state, expiring, () => {}, ['igrok'], undefined,
+    { handledResumes });
+  const noneCalls = fx.calls().filter(a => a[0] === 'provider' && a[1] === 'models' && a[3] === 'none');
+  assert.deepEqual(noneCalls, []);
+  const provider = (await providerDoc(fx.paths)).providers[0];
+  assert.equal(provider.noModels, undefined);
+  assert.deepEqual(provider.models, ['manual']);
 });
 
 test('resume-only pass with empty knownProviders only restores visible owned pauses with fresh quota', async t => {

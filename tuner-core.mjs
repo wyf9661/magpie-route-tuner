@@ -1983,8 +1983,9 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
     const recorded = state.tempQuotaPaused[pid] ?? {};
     const cur = providerOf(pid);
     // The priority pass only handles an owned, visible pause with a known cost.
-    // Missing records, manual changes and unknown costs stay in the full pass.
-    if (resumeOnly && (!cur || cur.off === true || cur.noModels !== true || recorded.costUnknown)) continue;
+    // Missing records and unknown costs stay in the full pass; an already-restored
+    // provider's stale record may be cleared without changing its selection.
+    if (resumeOnly && (!cur || cur.off === true || recorded.costUnknown)) continue;
     // provider 记录暂时不在 providers.json 里，不代表站没了：插件卸载/改名时 magpie 会把
     // 只有 picks 的记录收进 pluginLeft（认不回来就一直躺着），重装后又以「全模型」重新
     // 出现。旧版在这里一轮看不到就清账，暂停就这么丢了（2026-12-24 igrok）。现在：
@@ -2044,6 +2045,11 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
         const threshold = recorded.stopUsd ?? stopUsd;
         const recovered = parsed && Number.isFinite(parsed.available) && parsed.available >= threshold;
         if (!recovered) {
+          // The early pass must not create a new pause before a valid census.
+          // Keep a missing-provider record for the full pass when quota has not
+          // recovered, but allow an already-restored provider's stale record to
+          // be cleared before the census can block.
+          if (resumeOnly) continue;
           if (cfg.dryRun) {
             result.paused.push(pid);
             log(`[dry-run] ${pid}: 记录被重装重建、模型又全暴露，临时额度仍不足，重新暂停路由`);
@@ -2068,6 +2074,9 @@ async function reconcileTempQuotaPause(paths, cfg, state, expiring, log, knownPr
           continue;
         }
       }
+      // A manual restore or a verified recovery must not be paused again by
+      // the new-pause pass later in this same tick.
+      handledResumes.add(pid);
       delete state.tempQuotaPaused[pid]; changed = true;
       log(`${pid}: 模型已恢复（不再是仅看用量），清掉暂停记录`);
       continue;

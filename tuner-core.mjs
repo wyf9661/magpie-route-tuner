@@ -2285,15 +2285,19 @@ async function runOnce(paths, state, options = {}) {
   const dryRun = cfg.dryRun === true;
   const workingState = dryRun ? structuredClone(state ?? {}) : state;
 
-  // Run the census before log/rate work so an owned quota pause can recover
-  // from a fresh tick budget. New pauses still wait for the full evidence pass.
-  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
-  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
+  // Resume owned quota pauses before the group census can block or fail. The
+  // resume-only pass requires no group membership or knownProviders: it only
+  // touches a visible provider still paused as noModels with fresh recovered
+  // quota. New pauses still wait for the full census and evidence pass.
   const handledResumes = new Set();
-  const priorityQuota = groups.length && Object.keys(workingState.tempQuotaPaused ?? {}).length
-    ? await reconcileTempQuotaPause(paths, cfg, workingState, [], log, groupProviders, budget,
+  const priorityQuota = Object.keys(workingState.tempQuotaPaused ?? {}).length
+    ? await reconcileTempQuotaPause(paths, cfg, workingState, [], log, [], budget,
       { resumeOnly: true, handledResumes })
     : { deferred: 0 };
+  // New pauses and tuning still require a valid census; resume-only work above
+  // never pauses a provider on its own.
+  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
+  const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
 
   let now = Date.now();
   let usageRows = [], routeRows = [];

@@ -39,15 +39,18 @@ async function fixture(t, options = {}) {
   await writeFile(paths.providers, JSON.stringify({ providers: options.providers ?? [
     { id: 'igrok', noModels: true, edited: 'paused' }, { id: 'b' },
   ] }));
-  await writeFile(paths.quotas, JSON.stringify(options.quotas ?? { 'igrok/user': quota() }));
+  if (options.quotas === undefined) await writeFile(paths.quotas, JSON.stringify({ 'igrok/user': quota() }));
+  else if (options.quotas !== null) await writeFile(paths.quotas, JSON.stringify(options.quotas));
   const groups = options.groups ?? 'Quota  auto/quota  weight · stays turn igrok/m · b/m';
   await writeFile(bin, `#!${process.execPath}
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(callPath)}, JSON.stringify(args) + '\\n');
+const groupsMode = ${JSON.stringify(groups)};
 if (args[0] === 'groups') {
-  if (${JSON.stringify(groups)} === 'failure') process.exit(1);
-  console.log(${JSON.stringify(groups)});
+  if (groupsMode === 'failure') process.exit(1);
+  if (groupsMode === 'timeout') setTimeout(() => {}, 10000);
+  else console.log(groupsMode);
 } else if (args[0] === 'provider' && args[1] === 'models') {
   const mode = ${JSON.stringify(options.restoreMode ?? '')};
   if (mode === 'fail') process.exit(1);
@@ -98,14 +101,16 @@ test('quota recovery uses available command budget without reserving three group
   assert.deepEqual(JSON.parse(await readFile(fx.paths.state, 'utf8')).tempQuotaPaused, {});
 });
 
-test('known quota recovery precedes rate queries that would consume the remaining tick budget', async t => {
+test('known quota recovery precedes census and rate queries that would consume the remaining tick budget', async t => {
   const fx = await fixture(t);
   const budget = closedGroupBudget(() => !fx.calls().some(a => a[0] === 'provider' && a.length === 2));
   await runOnce(fx.paths, fx.state, { budget });
   const commands = fx.calls();
   const resumeAt = commands.findIndex(a => a[0] === 'provider' && a[1] === 'models');
+  const groupsAt = commands.findIndex(a => a[0] === 'groups');
   const rateAt = commands.findIndex(a => a[0] === 'provider' && a.length === 2);
-  assert.ok(resumeAt > 0 && rateAt > resumeAt, 'recover after the valid census and before rate reads');
+  assert.equal(resumeAt, 0);
+  assert.ok(groupsAt > resumeAt && rateAt > groupsAt, 'recover before the census and before rate reads');
   assert.deepEqual(restores(commands), [['provider', 'models', 'igrok', 'all']]);
   assert.equal((await providerDoc(fx.paths)).providers[0].noModels, undefined);
   assert.equal(fx.state.tempQuotaPaused.igrok, undefined);
@@ -123,14 +128,16 @@ test('a genuinely exhausted tick budget still defers recovery and preserves owne
   assert.deepEqual(fx.calls(), []);
 });
 
-test('stale, expired or insufficient temporary credit never restores models using permanent balance', async t => {
+test('stale, expired, missing or insufficient temporary credit never restores models using permanent balance', async t => {
   const now = Date.now();
-  for (const [name, entry] of [
-    ['stale', quota('igrok', '$14.2203', now - 2 * 3600_000)],
-    ['expired', quota('igrok', '$14.2203', now, now - 1000)],
-    ['insufficient', quota('igrok', '$0.01')],
+  for (const [name, quotas] of [
+    ['stale', { 'igrok/user': quota('igrok', '$14.2203', now - 2 * 3600_000) }],
+    ['expired', { 'igrok/user': quota('igrok', '$14.2203', now, now - 1000) }],
+    ['missing', {}],
+    ['missing-file', null],
+    ['insufficient', { 'igrok/user': quota('igrok', '$0.01') }],
   ]) await t.test(name, async t => {
-    const fx = await fixture(t, { quotas: { 'igrok/user': entry } });
+    const fx = await fixture(t, { quotas });
     await runOnce(fx.paths, fx.state);
     assert.deepEqual(restores(fx.calls()), []);
     assert.equal((await providerDoc(fx.paths)).providers[0].noModels, true);
@@ -168,16 +175,121 @@ test('a failed recovery is attempted once per tick and retains the saved selecti
   assert.equal((await providerDoc(fx.paths)).providers[0].noModels, true);
 });
 
-test('an empty or failed census cannot trigger the priority recovery pass', async t => {
-  for (const groups of ['', 'failure']) await t.test(groups || 'empty', async t => {
-    const fx = await fixture(t, { groups });
-    const original = structuredClone(fx.state);
+test('fresh recovered owned pause is restored before groups errors or times out', async t => {
+  for (const [groups, config, expected] of [
+    ['failure', {}, /magpie groups: exit 1/],
+    ['timeout', { scheduler: { groupsTimeoutMs: 1000 } }, /magpie groups: timeout/],
+  ]) await t.test(groups, async t => {
+    const fx = await fixture(t, { groups, config });
+    await assert.rejects(runOnce(fx.paths, fx.state), expected);
+    const commands = fx.calls();
+    assert.deepEqual(commands[0], ['provider', 'models', 'igrok', 'all']);
+    assert.equal(commands[1]?.[0], 'groups');
+    assert.deepEqual(restores(commands), [['provider', 'models', 'igrok', 'all']]);
+    assert.equal((await providerDoc(fx.paths)).providers[0].noModels, undefined);
+    assert.equal(fx.state.tempQuotaPaused.igrok, undefined);
+    assert.deepEqual(JSON.parse(await readFile(fx.paths.state, 'utf8')).tempQuotaPaused, {});
+  });
+});
+
+test('an empty census still restores a fresh owned pause', async t => {
+  const fx = await fixture(t, { groups: '' });
+  assert.equal(await runOnce(fx.paths, fx.state), 'no-groups');
+  assert.deepEqual(restores(fx.calls()), [['provider', 'models', 'igrok', 'all']]);
+  assert.equal((await providerDoc(fx.paths)).providers[0].noModels, undefined);
+  assert.equal(fx.state.tempQuotaPaused.igrok, undefined);
+  assert.deepEqual(JSON.parse(await readFile(fx.paths.state, 'utf8')).tempQuotaPaused, {});
+});
+
+test('new pauses still require a successful census', async t => {
+  for (const groups of ['failure', '']) await t.test(groups || 'empty', async t => {
+    const fx = await fixture(t, {
+      groups, state: {},
+      providers: [{ id: 'low', models: ['m1'], edited: 'e0' }, { id: 'b' }],
+      quotas: { 'low/user': quota('low', '$0.00') },
+    });
     if (groups === 'failure') await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
     else assert.equal(await runOnce(fx.paths, fx.state), 'no-groups');
     assert.deepEqual(fx.calls(), [['groups']]);
-    assert.deepEqual(fx.state, original);
+    assert.equal(fx.state.tempQuotaPaused, undefined);
+    const provider = (await providerDoc(fx.paths)).providers[0];
+    assert.equal(provider.noModels, undefined);
+    assert.deepEqual(provider.models, ['m1']);
+  });
+});
+
+test('stale or missing quota is not restored even when groups fails or times out', async t => {
+  const now = Date.now();
+  const cases = [
+    ['stale', 'failure', { 'igrok/user': quota('igrok', '$14.2203', now - 2 * 3600_000) }],
+    ['missing', 'timeout', null],
+  ];
+  for (const [name, groups, quotas] of cases) await t.test(`${name}/${groups}`, async t => {
+    const fx = await fixture(t, {
+      groups, quotas,
+      config: groups === 'timeout' ? { scheduler: { groupsTimeoutMs: 1000 } } : {},
+    });
+    const saved = await readFile(fx.paths.state, 'utf8');
+    const original = structuredClone(fx.state.tempQuotaPaused);
+    if (groups === 'failure') await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
+    else await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: timeout/);
+    assert.deepEqual(fx.calls(), [['groups']]);
+    assert.deepEqual(fx.state.tempQuotaPaused, original);
+    assert.equal(await readFile(fx.paths.state, 'utf8'), saved);
     assert.equal((await providerDoc(fx.paths)).providers[0].noModels, true);
   });
+});
+
+test('resume-only recovery never overwrites manual model selection or off state', async t => {
+  for (const [name, providers] of [
+    ['noModels removed', [{ id: 'igrok', models: ['manual'], edited: 'manual' }, { id: 'b' }]],
+    ['off', [{ id: 'igrok', off: true, noModels: true, edited: 'manual' }, { id: 'b' }]],
+  ]) await t.test(name, async t => {
+    const fx = await fixture(t, { groups: 'failure', providers });
+    const original = structuredClone(fx.state.tempQuotaPaused);
+    await assert.rejects(runOnce(fx.paths, fx.state), /magpie groups: exit 1/);
+    assert.deepEqual(restores(fx.calls()), []);
+    assert.deepEqual(fx.state.tempQuotaPaused, original);
+    const provider = (await providerDoc(fx.paths)).providers[0];
+    if (name === 'off') {
+      assert.equal(provider.off, true);
+      assert.equal(provider.noModels, true);
+    } else {
+      assert.equal(provider.noModels, undefined);
+      assert.deepEqual(provider.models, ['manual']);
+    }
+  });
+});
+
+test('resume-only pass with empty knownProviders only restores visible owned pauses with fresh quota', async t => {
+  const fx = await fixture(t, {
+    providers: [
+      { id: 'igrok', noModels: true, edited: 'paused' },
+      { id: 'manual', noModels: true, edited: 'manual' },
+      { id: 'disabled', off: true, noModels: true, edited: 'off' },
+      { id: 'b' },
+    ],
+    state: { tempQuotaPaused: {
+      igrok: pause({ models: ['m1'] }),
+      missing: pause(),
+      disabled: pause(),
+    } },
+    quotas: { 'igrok/user': quota(), 'manual/user': quota('manual'), 'missing/user': quota('missing'), 'disabled/user': quota('disabled') },
+  });
+  const result = await reconcileTempQuotaPause(fx.paths, withDefaults(null), fx.state, [], () => {}, [], undefined,
+    { resumeOnly: true });
+  assert.deepEqual(result, { paused: [], resumed: ['igrok'], deferred: 0 });
+  assert.deepEqual(restores(fx.calls()), [['provider', 'models', 'igrok', 'm1']]);
+  const providers = Object.fromEntries((await providerDoc(fx.paths)).providers.map(p => [p.id, p]));
+  assert.equal(providers.igrok.noModels, undefined);
+  assert.deepEqual(providers.igrok.models, ['m1']);
+  assert.equal(providers.manual.noModels, true);
+  assert.equal(providers.missing, undefined);
+  assert.equal(providers.disabled.off, true);
+  assert.equal(providers.disabled.noModels, true);
+  assert.equal(fx.state.tempQuotaPaused.igrok, undefined);
+  assert.equal(fx.state.tempQuotaPaused.missing.missingRounds, undefined);
+  assert.ok(fx.state.tempQuotaPaused.disabled);
 });
 
 test('a missing provider is counted once per tick, not once per quota pass', async t => {

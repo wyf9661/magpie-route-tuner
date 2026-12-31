@@ -38,9 +38,11 @@ the whole plugin or of the Magpie host.
    persisted group list (fresh installs and legacy fixtures) and as the write
    fallback. Group writes use the host web API (`GET /api/groups` +
    `POST /api/groups/save`, the Routing page's save boundary) when the web
-   endpoint and `MAGPIE_WEB_KEY` are available, preserving the full group
-   payload and changing only routing/affinity/weights/members; a failed login,
-   unknown group or non-2xx falls back to `magpie group set`.
+   endpoint and `MAGPIE_WEB_KEY` are available (weight/order intent and member
+   add/prune), preserving the full group payload and changing only
+   routing/affinity/weights/named members; pattern-matched members stay
+   derived. A failed login, unknown group or non-2xx falls back to
+   `magpie group set`.
    Production Altare: `magpie groups` hit the 180 s timeout every tick,
    `magpie group <id>` exceeded 120 s and `magpie group set` timed out at 60 s;
    census now takes ~1.3 ms locally on the production snapshot (93 groups), a

@@ -1684,23 +1684,39 @@ async function webLogin(base) {
   const cookies = headers.map(x => String(x).split(";")[0].trim()).filter(x => /^magpie_web_\d+=/.test(x));
   return cookies.length ? cookies.join("; ") : null;
 }
-async function webApplyGroup(id, routing, weights, members, stays) {
+async function webGroupSnapshot(id) {
   const base = await hostWebBase();
-  if (!base) return false;
+  if (!base) return null;
   if (!webSession || webSession.base !== base) {
     webSession = { base, cookie: await webLogin(base) };
   }
-  if (!webSession?.cookie) return false;
+  if (!webSession?.cookie) return null;
   const headers = { Cookie: webSession.cookie };
   const got = await fetch(`${base}/api/groups`, { headers, signal: AbortSignal.timeout(10_000) });
-  if (got.status === 401) { webSession = null; return false; }
-  if (!got.ok) { try { await got.body?.cancel(); } catch {} return false; }
+  if (got.status === 401) { webSession = null; return null; }
+  if (!got.ok) { try { await got.body?.cancel(); } catch {} return null; }
   const doc = await got.json();
   const list = Array.isArray(doc?.groups) ? doc.groups : [];
   const canon = groupCanonical(id);
   const group = list.find(g => g?.ref === id || g?.id === id || groupCanonical(g?.ref ?? g?.id ?? "") === canon);
-  if (!group) return false;
-  const payload = { ...group };
+  if (!group) return null;
+  return { base, headers, payload: { ...group } };
+}
+async function webSaveGroup(snapshot) {
+  const res = await fetch(`${snapshot.base}/api/groups/save`, {
+    method: "POST",
+    headers: { ...snapshot.headers, "Content-Type": "application/json" },
+    body: JSON.stringify(snapshot.payload),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (res.status === 401) webSession = null;
+  try { await res.body?.cancel(); } catch {}
+  return res.ok;
+}
+async function webApplyGroup(id, routing, weights, members, stays) {
+  const snapshot = await webGroupSnapshot(id);
+  if (!snapshot) return false;
+  const { payload } = snapshot;
   // groupJSON embeds provider.Group; derived read-only fields are ignored by
   // the host decoder, and the raw group fields go back unchanged except ours.
   if (routing) payload.routing = routing === "smart" ? "" : routing;
@@ -1711,16 +1727,20 @@ async function webApplyGroup(id, routing, weights, members, stays) {
     payload.weights = Object.fromEntries(Object.entries(weights).map(([m, w]) => [m, Math.max(1, Math.round(Number(w)))]));
     delete payload.weightTenths;
   }
-  const res = await fetch(`${base}/api/groups/save`, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (res.status === 401) webSession = null;
-  try { await res.body?.cancel(); } catch {}
-  return res.ok;
+  return webSaveGroup(snapshot);
 }
+async function webChangeMembers(id, values, adding) {
+  const snapshot = await webGroupSnapshot(id);
+  if (!snapshot) return false;
+  const { payload } = snapshot;
+  const matched = new Set(Array.isArray(payload.matched) ? payload.matched : []);
+  const named = (Array.isArray(payload.members) ? payload.members : []).filter(m => !matched.has(m));
+  const next = adding ? [...named.filter(m => !values.includes(m)), ...values] : named.filter(m => !values.includes(m));
+  if (equalList(next, named)) return true;
+  payload.members = next;
+  return webSaveGroup(snapshot);
+}
+function equalList(a, b) { return a.length === b.length && a.every((x, i) => x === b[i]); }
 async function applyGroup(cliId, routing, weights, members, stays) {
   try {
     if (await webApplyGroup(cliId, routing, weights, members, stays)) return;
@@ -1926,7 +1946,9 @@ async function changeMembers(g, values, adding, report, budget = null, reader = 
     const expected = adding ? [...before.namedMembers, ...values] : before.namedMembers.filter(m => !values.includes(m));
     if (budget && !budget.canSpend(2)) return "deferred";
     phase = `${op}-write`;
-    await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`], cliTimeouts.group);
+    if (!await webChangeMembers(id, values, adding)) {
+      await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`], cliTimeouts.group);
+    }
     phase = `${op}-readback`;
     const saved = await reader.read(id, { fresh: true });
     if (!unchangedAfterWrite(before, saved, expected)
@@ -3035,4 +3057,4 @@ export {
 };
 export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { createFileGroupReader, webApplyGroup, hostWebBase, parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };
+export const __test = { createFileGroupReader, webApplyGroup, webChangeMembers, hostWebBase, parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };

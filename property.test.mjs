@@ -333,7 +333,7 @@ test('property: web group save uses the host API shape and falls back when unava
     if (prevKey === undefined) delete process.env.MAGPIE_WEB_KEY; else process.env.MAGPIE_WEB_KEY = prevKey;
   });
   process.env.MAGPIE_WEB_URL = 'http://127.0.0.1:3430';
-  process.env.MAGPIE_WEB_KEY = 'unit-test-key';
+  process.env.MAGPIE_WEB_KEY = 'test-key-for-web-save';
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
@@ -359,4 +359,34 @@ test('property: web group save uses the host API shape and falls back when unava
   delete process.env.MAGPIE_WEB_KEY;
   process.env.MAGPIE_WEB_URL = 'http://127.0.0.1:3431';
   assert.equal(await __test.webApplyGroup('auto/m1', 'weight', { 'p1/m1': 8 }, null, 'auto'), false);
+});
+
+test('property: web member add/prune edits named members without touching pattern matches', async t => {
+  const originalFetch = globalThis.fetch;
+  const prevUrl = process.env.MAGPIE_WEB_URL;
+  const prevKey = process.env.MAGPIE_WEB_KEY;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (prevUrl === undefined) delete process.env.MAGPIE_WEB_URL; else process.env.MAGPIE_WEB_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.MAGPIE_WEB_KEY; else process.env.MAGPIE_WEB_KEY = prevKey;
+  });
+  process.env.MAGPIE_WEB_URL = 'http://127.0.0.1:3430';
+  process.env.MAGPIE_WEB_KEY = 'test-key-for-web-save';
+  let saved = null;
+  const group = {
+    id: 'auto-m1', ref: 'auto/m1', name: 'M1', members: ['p1/m1', 'p1/m2'], matched: ['p1/m2'],
+    routing: 'weight', weights: { 'p1/m1': 8 }, match: ['re:.*/m2$'],
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('/?k=')) return new Response(null, { status: 303, headers: { 'set-cookie': 'magpie_web_3430=sess; Path=/' } });
+    if (u.endsWith('/api/groups')) return Response.json({ groups: [group] });
+    if (u.endsWith('/api/groups/save')) { saved = JSON.parse(init.body); group.members = saved.members; return Response.json({ ok: true }); }
+    throw new Error('unexpected url ' + u);
+  };
+  assert.equal(await __test.webChangeMembers('auto/m1', ['p2/m1'], true), true);
+  assert.deepEqual(saved.members, ['p1/m1', 'p2/m1'], 'pattern-matched member is not promoted into named members');
+  assert.deepEqual(saved.match, ['re:.*/m2$'], 'patterns are preserved');
+  assert.equal(await __test.webChangeMembers('auto/m1', ['p1/m1'], false), true);
+  assert.deepEqual(saved.members, ['p2/m1'], 'prune removes only the named member');
 });

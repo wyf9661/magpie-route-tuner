@@ -34,12 +34,18 @@ the whole plugin or of the Magpie host.
    Fresh reads after a write reflect the new persisted weights.
 4. **No per-tick CLI stall on hosts with a persisted group list.** When
    `providers.json` carries groups, the tick performs zero `magpie groups` /
-   `magpie group <id>` CLI reads; CLI remains only for writes and for hosts
-   without a persisted group list (fresh installs and the legacy fixtures).
-   Production Altare: `magpie groups` hit the 180 s timeout every tick and
-   `magpie group <id>` exceeded 120 s; census now takes ~1.3 ms locally on the
-   production snapshot (93 groups), and a dry-run tick over production logs
-   completes in ~0.3 s.
+   `magpie group <id>` CLI reads; CLI remains only for hosts without a
+   persisted group list (fresh installs and legacy fixtures) and as the write
+   fallback. Group writes use the host web API (`GET /api/groups` +
+   `POST /api/groups/save`, the Routing page's save boundary) when the web
+   endpoint and `MAGPIE_WEB_KEY` are available, preserving the full group
+   payload and changing only routing/affinity/weights/members; a failed login,
+   unknown group or non-2xx falls back to `magpie group set`.
+   Production Altare: `magpie groups` hit the 180 s timeout every tick,
+   `magpie group <id>` exceeded 120 s and `magpie group set` timed out at 60 s;
+   census now takes ~1.3 ms locally on the production snapshot (93 groups), a
+   dry-run tick over production logs completes in ~0.3 s, and the host
+   `/api/groups` read took ~1.5 s.
 5. **Weights are bounded and degradation never promotes.** `scoreGroup` output
    is finite, within `[1, minWeight * maxRatio]`, deterministic; unavailable
    members stay at 1; low balance only caps at `minWeight`; probing/recovering/
@@ -60,7 +66,10 @@ the whole plugin or of the Magpie host.
 * Availability depends on the host's `providers-state.json` freshness; stale
   caches can misclassify a just-exposed model until the host refreshes it
   (bounded by the existing `staleProviderListMaxHours` pruning policy).
-* CLI writes still spawn the host binary; on very slow hosts they can time out
-  after the file write. `pendingWeights` recovers the state on the next tick.
+* If the web API is unavailable, group writes fall back to the CLI, which can
+  time out on very slow hosts; `pendingWeights` recovers the state on the next
+  tick. Web endpoint discovery reads the parent daemon's `/proc/<pid>/cmdline`
+  `--web` flag on Linux; hosts without it rely on `MAGPIE_WEB_URL` /
+  `MAGPIE_WEB_ADDR` or the CLI fallback.
 * Formal verification of the Magpie host's file-write atomicity is outside
   this repository; tests assume atomic host saves.

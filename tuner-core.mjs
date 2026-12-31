@@ -1641,7 +1641,90 @@ async function writeContextsBack(state, cfg, log, budget = null) {
 // ---------------------------------------------------------------------------
 // 应用
 // ---------------------------------------------------------------------------
-function applyGroup(cliId, routing, weights, members, stays) {
+// Group writes normally go through the host web API when it is reachable on
+// this machine: it is the same save path the Routing page uses and it runs in
+// the already-warm daemon, while spawning `magpie group set` rebuilds the
+// whole catalog from disk (on slow hosts that exceeded the CLI timeout).
+// Fall back to the CLI whenever the web endpoint, session or shape is unknown.
+let webSession = null;
+async function hostWebBase() {
+  const explicit = process.env.MAGPIE_WEB_URL || process.env.MAGPIE_WEB_ADDR;
+  if (explicit) {
+    const text = /^[a-z]+:\/\//i.test(explicit) ? explicit : `http://${explicit}`;
+    try { return new URL(text).origin; } catch {}
+  }
+  try {
+    const raw = await readFile(`/proc/${process.ppid}/cmdline`);
+    const args = raw.toString().split("\0").filter(Boolean);
+    for (let i = 0; i < args.length; i++) {
+      let value = null;
+      if (args[i].startsWith("--web=")) value = args[i].slice(6);
+      else if (args[i] === "--web" && args[i + 1]) value = args[++i];
+      if (!value) continue;
+      const hostPort = value.replace(/^[a-z]+:\/\//i, "");
+      const m = hostPort.match(/^(.*):(\d+)$/);
+      if (!m) continue;
+      let host = m[1] || "127.0.0.1";
+      if (host === "0.0.0.0" || host === "[::]" || host === "::") host = "127.0.0.1";
+      if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+      return `http://${host}:${m[2]}`;
+    }
+  } catch {}
+  return null;
+}
+async function webLogin(base) {
+  const key = process.env.MAGPIE_WEB_KEY;
+  if (!key) return null;
+  const res = await fetch(`${base}/?k=${encodeURIComponent(key)}`, {
+    redirect: "manual", signal: AbortSignal.timeout(5000),
+  });
+  try { await res.body?.cancel(); } catch {}
+  const headers = typeof res.headers.getSetCookie === "function"
+    ? res.headers.getSetCookie() : [res.headers.get("set-cookie")].filter(Boolean);
+  const cookies = headers.map(x => String(x).split(";")[0].trim()).filter(x => /^magpie_web_\d+=/.test(x));
+  return cookies.length ? cookies.join("; ") : null;
+}
+async function webApplyGroup(id, routing, weights, members, stays) {
+  const base = await hostWebBase();
+  if (!base) return false;
+  if (!webSession || webSession.base !== base) {
+    webSession = { base, cookie: await webLogin(base) };
+  }
+  if (!webSession?.cookie) return false;
+  const headers = { Cookie: webSession.cookie };
+  const got = await fetch(`${base}/api/groups`, { headers, signal: AbortSignal.timeout(10_000) });
+  if (got.status === 401) { webSession = null; return false; }
+  if (!got.ok) { try { await got.body?.cancel(); } catch {} return false; }
+  const doc = await got.json();
+  const list = Array.isArray(doc?.groups) ? doc.groups : [];
+  const canon = groupCanonical(id);
+  const group = list.find(g => g?.ref === id || g?.id === id || groupCanonical(g?.ref ?? g?.id ?? "") === canon);
+  if (!group) return false;
+  const payload = { ...group };
+  // groupJSON embeds provider.Group; derived read-only fields are ignored by
+  // the host decoder, and the raw group fields go back unchanged except ours.
+  if (routing) payload.routing = routing === "smart" ? "" : routing;
+  if (stays) payload.affinity = stays === "auto" ? "" : stays;
+  if (routing === "order" && Array.isArray(members) && members.length) payload.members = members;
+  if (weights && Object.keys(weights).length) {
+    if (Object.values(weights).some(w => !Number.isSafeInteger(Number(w)))) return false;
+    payload.weights = Object.fromEntries(Object.entries(weights).map(([m, w]) => [m, Math.max(1, Math.round(Number(w)))]));
+    delete payload.weightTenths;
+  }
+  const res = await fetch(`${base}/api/groups/save`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (res.status === 401) webSession = null;
+  try { await res.body?.cancel(); } catch {}
+  return res.ok;
+}
+async function applyGroup(cliId, routing, weights, members, stays) {
+  try {
+    if (await webApplyGroup(cliId, routing, weights, members, stays)) return;
+  } catch { /* web unavailable: CLI fallback below */ }
   const args = ["group", "set", cliId, `routing=${routing}`];
   if (stays) args.push(`stays=${stays}`);
   if (routing === "order" && members?.length) args.push(`models=${members.join(",")}`);
@@ -2952,4 +3035,4 @@ export {
 };
 export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { createFileGroupReader, parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };
+export const __test = { createFileGroupReader, webApplyGroup, hostWebBase, parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };

@@ -322,3 +322,41 @@ test('property: withDefaults clamps every scheduler and scoring bound', () => {
     assert.deepEqual(again, c, 'withDefaults is idempotent');
   }
 });
+
+test('property: web group save uses the host API shape and falls back when unavailable', async t => {
+  const originalFetch = globalThis.fetch;
+  const prevUrl = process.env.MAGPIE_WEB_URL;
+  const prevKey = process.env.MAGPIE_WEB_KEY;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (prevUrl === undefined) delete process.env.MAGPIE_WEB_URL; else process.env.MAGPIE_WEB_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.MAGPIE_WEB_KEY; else process.env.MAGPIE_WEB_KEY = prevKey;
+  });
+  process.env.MAGPIE_WEB_URL = 'http://127.0.0.1:3430';
+  process.env.MAGPIE_WEB_KEY = 'unit-test-key';
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    calls.push({ url: u, method: init.method || 'GET', headers: init.headers || {}, body: init.body });
+    if (u.includes('/?k=')) return new Response(null, { status: 303, headers: { 'set-cookie': 'magpie_web_3430=sess; Path=/; HttpOnly' } });
+    if (u.endsWith('/api/groups')) return Response.json({ groups: [
+      { id: 'auto-m1', ref: 'auto/m1', name: 'M1', members: ['p1/m1', 'p2/m1'], routing: 'weight', weights: { 'p1/m1': 8, 'p2/m1': 8 }, weightTenths: { 'p1/m1': 5 }, memberInfo: [] },
+    ] });
+    if (u.endsWith('/api/groups/save')) return Response.json({ ok: true });
+    throw new Error('unexpected url ' + u);
+  };
+  assert.equal(await __test.webApplyGroup('auto/m1', 'weight', { 'p1/m1': 10, 'p2/m1': 4 }, null, 'auto'), true);
+  assert.deepEqual(calls.map(c => `${c.method} ${new URL(c.url).pathname}`), ['GET /', 'GET /api/groups', 'POST /api/groups/save']);
+  assert.match(String(calls[1].headers.Cookie), /^magpie_web_3430=sess$/);
+  const sent = JSON.parse(calls[2].body);
+  assert.equal(sent.id, 'auto-m1');
+  assert.equal(sent.routing, 'weight');
+  assert.equal(sent.affinity, '');
+  assert.deepEqual(sent.weights, { 'p1/m1': 10, 'p2/m1': 4 });
+  assert.equal(Object.hasOwn(sent, 'weightTenths'), false);
+  // An unknown group or missing session falls back (returns false) without throwing.
+  assert.equal(await __test.webApplyGroup('auto/missing', 'weight', { 'p1/m1': 8 }, null, 'auto'), false);
+  delete process.env.MAGPIE_WEB_KEY;
+  process.env.MAGPIE_WEB_URL = 'http://127.0.0.1:3431';
+  assert.equal(await __test.webApplyGroup('auto/m1', 'weight', { 'p1/m1': 8 }, null, 'auto'), false);
+});

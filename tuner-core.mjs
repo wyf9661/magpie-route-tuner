@@ -565,6 +565,7 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
       models,
       modelsLower: lowerSet(models),
       on,
+      onLower: lowerSet(on),
       ready: p.ready !== false,
       off: p.off === true,
       fetched: Date.parse(p.fetched ?? "") || 0,
@@ -591,6 +592,197 @@ async function loadServedModels(paths, { now = Date.now() } = {}) {
   }
   return map;
 }
+
+// ---------------------------------------------------------------------------
+// File-backed group view
+// ---------------------------------------------------------------------------
+// `magpie groups` and `magpie group <id>` spawn the host CLI, which rebuilds
+// the whole provider catalog on every call. On slow hosts (a single-core proot
+// sandbox) that took minutes and every tick aborted at the CLI timeout. The
+// persisted group records in providers.json and the served catalog cache in
+// providers-state.json already hold what the tuner reads; build the read view
+// from them directly. Writes still go through `magpie group set`.
+function groupSlug(value) {
+  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+function groupCanonical(value) {
+  let s = String(value ?? "");
+  if (s.startsWith("auto/")) s = s.slice(5);
+  else if (s.startsWith("group/")) s = s.slice(6);
+  else if (s.startsWith("auto-")) s = s.slice(5);
+  else if (s.startsWith("group-")) s = s.slice(6);
+  return groupSlug(s);
+}
+function createFileGroupReader(paths, initialDoc, servedModels, state = {}) {
+  let providersDoc = initialDoc;
+  const pickIds = new Map();
+  for (const p of providersDoc?.providers ?? []) {
+    if (p?.id && Array.isArray(p.models)) pickIds.set(p.id, p.models.filter(x => typeof x === "string" && x));
+  }
+  const servedLower = new Map();
+  for (const [pid, info] of servedModels ?? []) {
+    const set = new Set(info?.onLower ?? [...(info?.on ?? [])].map(x => String(x).toLowerCase()));
+    for (const id of pickIds.get(pid) ?? []) set.add(id.toLowerCase());
+    servedLower.set(pid, set);
+  }
+  const cliIdByCanon = new Map();
+  for (const source of [state?.decisions, state?.applied, state?.availability, state?.pendingWeights]) {
+    for (const key of Object.keys(source ?? {})) {
+      if (!key.startsWith("auto/") && !key.startsWith("group/")) continue;
+      const canon = groupCanonical(key);
+      if (!cliIdByCanon.has(canon)) cliIdByCanon.set(canon, key);
+    }
+  }
+  function memberServed(member) {
+    const parsed = memberModelOf(member);
+    if (!parsed) return true; // nested group/...: keep it, the host decides
+    const info = servedModels?.get(parsed.pid);
+    if (!info || info.off || info.ready === false || info.endpointUnavailable) return false;
+    const set = servedLower.get(parsed.pid);
+    return Boolean(set?.has(String(parsed.model).toLowerCase()) || set?.has(String(parsed.full).toLowerCase()));
+  }
+  function isExcluded(exclude, id) {
+    if (!Array.isArray(exclude)) return false;
+    const parsed = memberModelOf(id);
+    const base = parsed ? `${parsed.pid}/${parsed.model}` : id;
+    for (const raw of exclude) {
+      const rule = String(raw ?? "").trim().replace(/^magpie\//, "");
+      if (!rule) continue;
+      if (isPatternText(rule)) {
+        if (patternMatches(rule, id, { strict: true }) || (base !== id && patternMatches(rule, base, { strict: true }))) return true;
+      } else if (id.toLowerCase() === rule.toLowerCase() || base.toLowerCase() === rule.toLowerCase()) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function build() {
+    const entries = [];
+    for (const [pid, info] of servedModels ?? []) {
+      if (!info || info.off || info.ready === false || info.endpointUnavailable) continue;
+      const seen = new Set();
+      const add = raw => {
+        if (typeof raw !== "string" || !raw) return;
+        const key = raw.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        entries.push({ id: `${pid}/${raw}`, pid, model: raw });
+      };
+      for (const id of info.on ?? []) add(id);
+      for (const id of pickIds.get(pid) ?? []) add(id);
+    }
+    const spellingByKey = new Map();
+    for (const e of entries) {
+      const key = groupSlug(sameModelId(e.model));
+      if (!spellingByKey.has(key)) spellingByKey.set(key, []);
+      spellingByKey.get(key).push(e.model);
+    }
+    const spellFor = id => {
+      const key = id.startsWith("auto-") ? id.slice(5) : "";
+      const list = spellingByKey.get(key) ?? [];
+      return list.find(x => !/\s/.test(x)) ?? list[0] ?? key;
+    };
+    const groups = [];
+    const storedByCliId = new Map();
+    const buildRecord = (g, derived = false) => {
+      const storedId = g?.id ?? "";
+      const auto = storedId.startsWith("auto-");
+      let cliId = cliIdByCanon.get(groupCanonical(storedId));
+      if (!cliId || (auto ? !cliId.startsWith("auto/") : !cliId.startsWith("group/"))) {
+        cliId = auto ? `auto/${spellFor(storedId)}` : `group/${g.listedAs || storedId}`;
+      }
+      const named = (g.members ?? []).filter(m => typeof m === "string" && m);
+      const patterns = (g.match ?? []).map(cleanPattern).filter(p => p !== null && p !== "");
+      const namedBase = new Set(named.map(m => {
+        const parsed = memberModelOf(m);
+        return (parsed ? `${parsed.pid}/${parsed.model}` : m).toLowerCase();
+      }));
+      const matched = [];
+      if (patterns.length) {
+        for (const e of entries) {
+          const lower = e.id.toLowerCase();
+          if (namedBase.has(lower) || matched.includes(e.id) || isExcluded(g.exclude, e.id)) continue;
+          if (patterns.some(p => patternMatches(p, e.id, { strict: true }))) matched.push(e.id);
+        }
+      }
+      let members = [...named, ...matched];
+      if (Array.isArray(g.placed) && g.placed.length) {
+        const left = new Set(members);
+        const placed = [];
+        for (const id of g.placed) if (left.has(id)) { placed.push(id); left.delete(id); }
+        for (const id of members) if (left.has(id)) { placed.push(id); left.delete(id); }
+        members = placed;
+      }
+      const unavailable = new Set(members.filter(m => !memberServed(m)));
+      return {
+        name: g.name || storedId, cliId, storedId, derived,
+        routing: g.routing || "smart",
+        stays: g.affinity ?? g.stays ?? "auto",
+        patterns, members, matched,
+        namedMembers: members.filter(m => !matched.includes(m)),
+        unavailable, weights: isObject(g.weights) ? g.weights : {},
+      };
+    };
+    const hidden = new Set();
+    const storedAutoKeys = new Set();
+    for (const g of providersDoc?.groups ?? []) {
+      if (!g?.id) continue;
+      if (g.hidden) { hidden.add(g.id); continue; }
+      if (g.id.startsWith("auto-")) storedAutoKeys.add(g.id.slice(5));
+      const rec = buildRecord(g);
+      groups.push(rec);
+      storedByCliId.set(rec.cliId, rec);
+    }
+    // Derived auto groups not stored yet: same grouping as Magpie (models more
+    // than one provider exposes under the same normalized name).
+    const byKey = new Map();
+    for (const e of entries) {
+      const key = sameModelId(e.model);
+      let list = byKey.get(key);
+      if (!list) { list = []; byKey.set(key, list); }
+      if (!list.some(x => x.pid === e.pid)) list.push(e);
+    }
+    for (const [key, list] of byKey) {
+      if (list.length < 2 || storedAutoKeys.has(groupSlug(key)) || hidden.has(`auto-${groupSlug(key)}`)) continue;
+      const id = `auto-${groupSlug(key)}`;
+      const members = list.map(e => e.id);
+      const rec = buildRecord({ id, name: list[0].model, members }, true);
+      if (!groups.some(g => g.cliId === rec.cliId)) {
+        groups.push(rec);
+        storedByCliId.set(rec.cliId, rec);
+      }
+    }
+    return { groups, storedByCliId };
+  }
+  let view = build();
+  const liveOf = rec => {
+    const weights = {};
+    if (rec.routing === "weight") {
+      for (const member of rec.members) {
+        const value = Number(rec.weights?.[member]);
+        weights[member] = Number.isFinite(value) && value > 0 ? value : 1;
+      }
+    }
+    return {
+      routing: rec.routing, stays: rec.stays, weights,
+      members: rec.members, matched: rec.matched,
+      unavailable: rec.unavailable, namedMembers: rec.namedMembers, patterns: rec.patterns,
+    };
+  };
+  return {
+    groups: () => view.groups,
+    async read(id, { fresh = false } = {}) {
+      if (fresh && paths?.providers) {
+        const latest = await readJson(paths.providers, null);
+        if (latest) { providersDoc = latest; view = build(); }
+      }
+      const rec = view.storedByCliId.get(id);
+      if (!rec) throw new Error(`magpie group ${id}: not found`);
+      return liveOf(rec);
+    },
+  };
+}
+function isObject(value) { return Boolean(value) && typeof value === "object" && !Array.isArray(value); }
 
 const MEMBER_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "fast"]);
 
@@ -670,11 +862,23 @@ function snapshotDate(s) {
   return false;
 }
 
+// Unicode White_Space as Go's strings.TrimSpace sees it (JS trim differs:
+// it drops U+FEFF and keeps U+0085).
+const GO_SPACE_EDGE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/gu;
+// Go's strings.ToLower maps runes one-to-one (simple case mapping): JS
+// toLowerCase expands U+0130 to "i\u0307" and folds final sigma contextually.
+function simpleLower(text) {
+  let out = "";
+  for (const ch of text) {
+    const lower = ch.toLowerCase();
+    out += lower.length > 1 ? lower[0] : lower;
+  }
+  return out;
+}
 function sameModelId(id) {
-  let k = String(id ?? "").toLowerCase().trim();
+  let k = simpleLower(String(id ?? "").replace(GO_SPACE_EDGE, ""));
   const slash = k.lastIndexOf("/");
   if (slash >= 0) k = k.slice(slash + 1);
-  // Go's [\s\p{Zs}_-] has no U+FEFF, U+000B, U+2028 or U+2029; keep this index in sync.
   k = k.replace(/[ \t\n\f\r\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000_-]+/g, "-").replace(/^-+|-+$/g, "");
   const b = [...k];
   for (let i = 1; i + 1 < b.length; i++) {
@@ -1451,7 +1655,8 @@ const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]
 const PLUGIN_ROUTING_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const validGroupLive = live => (GROUP_ROUTINGS.has(live.routing) || PLUGIN_ROUTING_RE.test(live.routing)) && Boolean(live.stays)
   && live.members.every(m => MEMBER_RE.test(m)) && new Set(live.members).size === live.members.length;
-const readGroup = async id => parseGroupLive(await runMagpie(["group", id], cliTimeouts.group));
+const cliGroupReader = { async read(id) { return parseGroupLive(await runMagpie(["group", id], cliTimeouts.group)); } };
+const readGroup = id => cliGroupReader.read(id);
 
 function agreesWithCensus(group, live) {
   return validGroupLive(live) && live.routing !== "manual"
@@ -1471,7 +1676,7 @@ function groupIntent(g, weights, stays) {
   return { routing: "weight", members: g.members, weights, stays };
 }
 
-async function applyGroupIntent(g, intent, cfg, state, report, now, budget = null) {
+async function applyGroupIntent(g, intent, cfg, state, report, now, budget = null, reader = cliGroupReader) {
   if (budget && !budget.canSpend(1)) return "deferred";
   const id = g.cliId;
   const { routing, stays, weights } = intent;
@@ -1483,7 +1688,7 @@ async function applyGroupIntent(g, intent, cfg, state, report, now, budget = nul
   let phase = `${routing}-read`;
   let liveChecked = false;
   try {
-    const live = await readGroup(id);
+    const live = await reader.read(id);
     liveChecked = true;
     let stagedAdopt = null;
     const liveWeights = Object.fromEntries(live.members.map(m => [m, live.weights[m] ?? 1]));
@@ -1557,7 +1762,7 @@ async function applyGroupIntent(g, intent, cfg, state, report, now, budget = nul
       }
       await applyGroup(id, routing, weights, null, stays);
       phase = `${routing}-readback`;
-      const saved = await readGroup(id);
+      const saved = await reader.read(id, { fresh: true });
       if (!unchangedAfterWrite(live, saved, live.namedMembers, routing, stays)
         || Object.entries(weights ?? {}).some(([m, w]) => (saved.weights[m] ?? 1) !== w)) {
         throw new Error("live routing, stays, members, patterns or weights differ from intent");
@@ -1581,13 +1786,13 @@ async function applyGroupIntent(g, intent, cfg, state, report, now, budget = nul
 // Never rewrite models from a partial list: order is a whole-group operation.
 // Read the daemon's full member list, exclude pattern/manual groups, then write
 // and read back. A host that cannot do this only skips the order write.
-async function prioritizeGroup(g, hard, cfg, state, report, now, budget = null) {
+async function prioritizeGroup(g, hard, cfg, state, report, now, budget = null, reader = cliGroupReader) {
   const id = g.cliId;
   if (budget && !budget.canSpend(1)) return "deferred";
   let phase = "order-read";
   let liveChecked = false;
   try {
-    const live = await readGroup(id);
+    const live = await reader.read(id);
     liveChecked = true;
     if (!live.routing || live.routing === "manual" || live.patterns.length
       || !g.members.every(m => live.members.includes(m))) {
@@ -1612,7 +1817,7 @@ async function prioritizeGroup(g, hard, cfg, state, report, now, budget = null) 
       phase = "order-write";
       await applyGroup(id, "order", null, ordered, stays);
       phase = "order-readback";
-      const saved = await readGroup(id);
+      const saved = await reader.read(id, { fresh: true });
       if (!matches(saved)) throw new Error("group order readback mismatch");
     }
     report.overridden++;
@@ -1625,13 +1830,13 @@ async function prioritizeGroup(g, hard, cfg, state, report, now, budget = null) 
   }
 }
 
-async function changeMembers(g, values, adding, report, budget = null) {
+async function changeMembers(g, values, adding, report, budget = null, reader = cliGroupReader) {
   const id = g.cliId, op = adding ? "add" : "prune";
   if (budget && !budget.canSpend(1)) return "deferred";
   let phase = `${op}-read`;
   let liveChecked = false;
   try {
-    const before = await readGroup(id);
+    const before = await reader.read(id);
     liveChecked = true;
     phase = `${op}-conflict`;
     if (!agreesWithCensus(g, before)) throw new Error("group changed since census");
@@ -1640,7 +1845,7 @@ async function changeMembers(g, values, adding, report, budget = null) {
     phase = `${op}-write`;
     await runMagpie(["group", "set", id, `models${adding ? "+" : "-"}=${values.join(",")}`], cliTimeouts.group);
     phase = `${op}-readback`;
-    const saved = await readGroup(id);
+    const saved = await reader.read(id, { fresh: true });
     if (!unchangedAfterWrite(before, saved, expected)
       || expected.some(m => (before.weights[m] ?? 1) !== (saved.weights[m] ?? 1))) throw new Error("member readback mismatch");
     g.members = saved.members;
@@ -1668,9 +1873,9 @@ function groupNeedsChange(cur, spec) {
 // magpie 的组 pattern（#766）是按「provider/model」表达式自动维护成员的模型级规则：
 // 新站点/新暴露模型自动加入，上游摘除自动离开。配置在 manage.patterns，用
 // models+= / models-= 单独增删 pattern，避免 models= 把命名成员或其它规则冲掉。
-function patternMatches(pattern, id) {
+function patternMatches(pattern, id, { strict = false } = {}) {
   const cleaned = cleanPattern(pattern);
-  if (cleaned === null) return true; // unreadable pattern: conservative
+  if (cleaned === null) return !strict; // unreadable pattern: conservative unless strict
   let p = cleaned;
   if (p.startsWith("free:")) p = p.slice(5).trim();
   if (!p) return false;
@@ -1683,19 +1888,36 @@ function patternMatches(pattern, id) {
       try { return new RegExp(`^(?:${src})$`, flags).test(id); } catch { /* try next */ }
     }
     // 读不懂的正则（lookahead 之类）保守当作「可能覆盖」：宁可少摘一个成员，不误摘
-    return true;
+    return !strict;
   }
   const esc = p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${esc}$`, "i").test(id);
+  // Unicode simple case folding needs the `u` flag too (k matches U+212A, s
+  // matches U+017F). Fall back for engines without it.
+  for (const flags of ["iu", "i", "u", ""]) {
+    try { return new RegExp(`^${esc}$`, flags).test(id); } catch { /* try next */ }
+  }
+  return !strict;
 }
 
 // 配置驱动 reconcile：把 config.manage 里声明的组/别名/规则对齐到 magpie。
 // 读现状 → diff → 变了才 group add/set / model name，没变不动。跑在 tick 里（Bun 侧有 CLI）。
-async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) {
+async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null, reader = null) {
   configureCli(cfg);
   const manage = cfg?.manage ?? {};
   const report = { groups: 0, aliases: 0, patterns: 0, deferred: 0, failures: [] };
   if (cfg.dryRun) return report;
+  let groupReader = reader;
+  if (!groupReader) {
+    try {
+      const doc = await readJson(paths.providers, null);
+      if (Array.isArray(doc?.groups)) {
+        const served = await loadServedModels(paths, { now: Date.now() });
+        const current = await readJson(paths.state, {});
+        groupReader = createFileGroupReader(paths, doc, served, current);
+      }
+    } catch { groupReader = null; }
+  }
+  const readOne = id => groupReader ? groupReader.read(id) : readGroup(id);
   const blockedGroups = new Set(conflicts);
   const blockedPatterns = new Set();
   const fail = (blocked, id, phase, err) => {
@@ -1710,7 +1932,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) 
     if (!models.length) continue;
     let phase = "managed-read";
     try {
-      const before = await readGroup(id);
+      const before = await readOne(id);
       if (!validGroupLive(before) || before.routing === "manual") throw new Error("incomplete or manual group");
       // Pattern groups only manage their declared patterns; membership and
       // routing stay with manage.patterns / the host so pattern overlap or a
@@ -1733,7 +1955,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) 
       phase = "managed-write";
       await runMagpie(args, cliTimeouts.group);
       phase = "managed-readback";
-      const saved = await readGroup(id);
+      const saved = await readOne(id);
       if (!unchangedAfterWrite(before, saved, models, spec.routing ?? before.routing, spec.stays ?? before.stays)) throw new Error("managed group readback mismatch");
       report.groups++;
     } catch (err) { fail(blockedGroups, id, phase, err); }
@@ -1757,7 +1979,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) 
       const cleaned = (Array.isArray(want) ? want : [want]).filter(Boolean).map(cleanPattern);
       if (cleaned.some(p => p === null)) throw new Error("invalid pattern declaration");
       const patterns = [...new Set(cleaned.filter(Boolean))];
-      const before = await readGroup(id);
+      const before = await readOne(id);
       if (!validGroupLive(before)) throw new Error("incomplete group");
       const remove = before.patterns.filter(p => !patterns.includes(p));
       const add = patterns.filter(p => !before.patterns.includes(p));
@@ -1766,7 +1988,7 @@ async function reconcileManaged(paths, cfg, log, conflicts = [], budget = null) 
       phase = "patterns-write";
       await runMagpie(["group", "set", id, ...add.map(p => `models+=${p}`), ...remove.map(p => `models-=${p}`)], cliTimeouts.group);
       phase = "patterns-readback";
-      const saved = await readGroup(id);
+      const saved = await readOne(id);
       if (!validGroupLive(saved) || saved.routing !== before.routing || saved.stays !== before.stays
         || !sameList(saved.namedMembers, before.namedMembers) || !sameList([...saved.patterns].sort(), [...patterns].sort())) {
         throw new Error("pattern readback mismatch");
@@ -2305,7 +2527,19 @@ async function runOnce(paths, state, options = {}) {
     : { deferred: 0 };
   // New pauses and tuning still require a valid census; resume-only work above
   // never pauses a provider on its own.
-  const groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
+  const providersDocAtStart = await readJson(paths.providers, null);
+  const servedModelsAtStart = await loadServedModels(paths, { now: Date.now() });
+  let groupReader = null;
+  let groups = null;
+  if (Array.isArray(providersDocAtStart?.groups)) {
+    const candidate = createFileGroupReader(paths, providersDocAtStart, servedModelsAtStart, workingState);
+    const listed = candidate.groups();
+    if (listed.length) { groupReader = candidate; groups = listed; }
+  }
+  if (!groups) {
+    groups = parseGroupsCli(await runMagpie(["groups"], cliTimeouts.groups));
+    groupReader = { read: id => cliGroupReader.read(id) };
+  }
   const groupProviders = groups.flatMap((g) => g.members.map((m) => m.split("/")[0]));
 
   let now = Date.now();
@@ -2317,7 +2551,7 @@ async function runOnce(paths, state, options = {}) {
     logFailure = err;
     log(`日志窗口不可用，本轮跳过打分证据: ${err?.message ?? err}`);
   }
-  const providersDoc = await readJson(paths.providers, null);
+  const providersDoc = providersDocAtStart;
   const deletedProviderAt = new Map();
   for (const entry of Array.isArray(providersDoc?.deleted) ? providersDoc.deleted : []) {
     const id = entry?.id;
@@ -2395,7 +2629,7 @@ async function runOnce(paths, state, options = {}) {
   const retryMinutes = Number(cfg.addRetryCooldownMinutes);
   const addRetryMs = (Number.isFinite(retryMinutes) && retryMinutes >= 0 ? retryMinutes : 30) * 60_000;
   const needServed = cfg.pruneStale !== false || cfg.addMissing !== false;
-  const servedModels = await loadServedModels(paths, { now });
+  const servedModels = servedModelsAtStart;
   if (needServed && !servedModels?.size) log("上游模型目录读不到，本轮不摘除已下线成员、不补新暴露成员");
   const availabilityResult = updateAvailability(workingState, groups, servedModels, now);
   if (cfg.pruneStale === false) workingState.staleWatch = {};
@@ -2470,7 +2704,7 @@ async function runOnce(paths, state, options = {}) {
         } else {
           if (!cfg.dryRun) {
             if (!canLive()) { report.deferred++; continue; }
-            const changed = await changeMembers(g, prune, false, report, budget);
+            const changed = await changeMembers(g, prune, false, report, budget, groupReader);
             if (changed === "deferred") { report.deferred++; continue; }
             if (changed !== "done") {
               if (changed === "failed-checked") markChecked(g.cliId);
@@ -2498,7 +2732,7 @@ async function runOnce(paths, state, options = {}) {
       if (ready.length) {
         if (!cfg.dryRun) {
           if (!canLive()) { report.deferred++; continue; }
-          const changed = await changeMembers(g, ready, true, report, budget);
+          const changed = await changeMembers(g, ready, true, report, budget, groupReader);
           if (changed === "deferred") { report.deferred++; continue; }
           if (changed !== "done") {
             workingState.addWatch[g.cliId] = { ...watch, at: now, failedAt: now };
@@ -2573,7 +2807,7 @@ async function runOnce(paths, state, options = {}) {
     const stays = cfg.staysGroups?.[g.cliId] ?? cfg.stays;
     if (hard.length) {
       if (!canLive()) { report.deferred++; continue; }
-      const result = await prioritizeGroup(g, hard, cfg, workingState, report, now, budget);
+      const result = await prioritizeGroup(g, hard, cfg, workingState, report, now, budget, groupReader);
       if (result === "deferred") { report.deferred++; continue; }
       if (schedulerActive && result !== "failed") markChecked(g.cliId);
       continue;
@@ -2621,7 +2855,7 @@ async function runOnce(paths, state, options = {}) {
     intents.push([g, groupIntent(g, weights, stays)]);
   }
   for (const [group, intent] of intents) {
-    const result = await applyGroupIntent(group, intent, cfg, workingState, report, now, budget);
+    const result = await applyGroupIntent(group, intent, cfg, workingState, report, now, budget, groupReader);
     if (result === "deferred") report.deferred++;
     else if (schedulerActive && result !== "failed") markChecked(group.cliId);
   }
@@ -2718,4 +2952,4 @@ export {
 };
 export { resolveExpiringProviders };
 export { scoreGroup, actualShares, attachRouteSignals };
-export const __test = { parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };
+export const __test = { createFileGroupReader, parseGroupsCli, parseGroupLive, parseUsdBalance, parseCreditBalance, loadBalances, loadCredits, isFreshQuota, splitMember, splitTopLevel, scoreGroup, actualShares, attachRouteSignals, usageStats, sameWeights, withDefaults, clamp, buildProviderIndex, resolvePid, readUsageRows, shrinkGuard, modelIdsOf, loadServedModels, memberModelOf, staleMembers, stalePruneDecision, watchDecision, sameModelId, snapshotDate, missingServedMembers, patternMatches, cleanPattern, groupTraceActivity, orderGroupCandidates };
